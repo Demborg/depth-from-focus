@@ -31,7 +31,16 @@ async function streamDecided() {
 const step = (fn) => { queue = queue.then(fn).catch((e) => postMessage({ type: "error", message: String(e?.message ?? e) })); };
 
 onmessage = ({ data: m }) => {
-  if (m.type === "begin") step(async () => { await getDff(); seq++; session?.free(); session = null; metas = []; opts = m.opts ?? {}; lag = !!m.lag; early = m.early ?? true; });
+  if (m.type === "begin") step(async () => {
+    const dff = await getDff();
+    seq++; session?.free(); session = null; metas = [];
+    opts = m.opts ?? {}; lag = !!m.lag; early = m.early ?? true;
+    // Pre-allocate the GPU focus volume during the lens-park settle so frame 1-2 never stutter.
+    if (opts.width && opts.height) {
+      session = dff.begin(opts);
+      session.alloc(opts.width, opts.height);
+    }
+  });
   if (m.type === "frame") step(async () => {
     const dff = await getDff();
     const t = performance.now();

@@ -83,6 +83,12 @@ class Handler(SimpleHTTPRequestHandler):
             (d / "meta.json").write_bytes(body)
             print("META", stack, flush=True)
             return self._reply()
+        if u.path == "/api/blob":
+            name = q.get("name", "")
+            if not SAFE.match(name):
+                return self._reply(400, {"error": "bad name"})
+            (d / name).write_bytes(body)
+            return self._reply()
         self._reply(404, {"error": "unknown"})
 
 

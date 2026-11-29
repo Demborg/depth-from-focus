@@ -1,13 +1,16 @@
 // Lens-lag relabelling: during a continuous sweep the Pixel 9's lens trails focus requests by
-// about 271 ms (up and down sweeps agree), so each frame is labelled with the focus that was
-// requested lagMs before it was grabbed.
+// ~235 ms from request to frame arrival (t_grab_ms), or ~271 ms to post-JPEG t_ms on legacy
+// stacks recorded before t_grab_ms existed.
 export const PIXEL9_LAG_MS = 271;
+export const PIXEL9_GRAB_LAG_MS = 235;
 
 /** Focus (1/m) of each frame at grab time, given request times; the lens trails requests by lagMs. */
-export function laggedDiopters(frames, lagMs = PIXEL9_LAG_MS) {
+export function laggedDiopters(frames, lagMs) {
+  const useGrab = frames.every((f) => f.t_grab_ms != null);
+  const lag = lagMs ?? (useGrab ? PIXEL9_GRAB_LAG_MS : PIXEL9_LAG_MS);
   const req = frames.map((f) => [f.t_req_ms, 1 / f.focus_requested]);
   return frames.map((f) => {
-    const t = f.t_ms - lagMs;
+    const t = (useGrab ? f.t_grab_ms : f.t_ms) - lag;
     if (t <= req[0][0]) return req[0][1];
     for (let i = 1; i < req.length; i++) {
       if (t <= req[i][0]) {

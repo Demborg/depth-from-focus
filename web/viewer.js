@@ -280,6 +280,21 @@ document.querySelectorAll("[data-depth]").forEach((b) => b.addEventListener("cli
 async function replay(id) {
   ui.status(`Loading ${id}…`);
   const meta = await fetch(`stacks/${id}/meta.json`).then((r) => r.json());
+  if (meta.fast) {
+    const [depthBuf, aifBlob] = await Promise.all([
+      fetch(`stacks/${id}/depth.bin`).then((r) => r.arrayBuffer()),
+      fetch(`stacks/${id}/aif.jpg`).then((r) => r.blob()),
+    ]);
+    const [res, aif] = await Promise.all([unpackResult(depthBuf, meta.fast.compressed), unpackAifJpeg(aifBlob)]);
+    capture = { meta, result: res, colors: aif.rgb, framed: false };
+    $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
+    $("s-wasm").textContent = `phone +${((meta.fast.finishWallMs ?? meta.fast.finishMs ?? 0) / 1000).toFixed(2)} s`;
+    $("s-ori").textContent = meta.orientation ? meta.orientation.source.replace("Sensor", "") : "none";
+    build();
+    window.viewer.lastReplay = { r: res };
+    ui.status(`Replaying ${id}`, "linked");
+    return;
+  }
   const blobs = await Promise.all(meta.frames.map((f) => fetch(`stacks/${id}/${f.file}`).then((r) => r.blob())));
   const lag = meta.frames.every((f) => f.t_req_ms != null) && meta.params?.settle === 0;
   const ingest = newIngest({ lag, orientation: meta.orientation, frames: meta.frames.length });
@@ -357,7 +372,7 @@ link.addEventListener("wire", (e) => {
         saving = SAVE ? { id: m.id, uploads: [] } : null;
       } else {
         pending = null;
-        saving = null;
+        saving = SAVE ? { id: m.id, uploads: [] } : null;
         startLive(phoneOrientation);
       }
       $("b-sweep").disabled = true;
@@ -371,15 +386,24 @@ link.addEventListener("wire", (e) => {
       $("s-wasm").textContent = `${(live?.count ?? 0).toLocaleString()} live points`;
     }
     if (m.type === "aif") {
+      save(`blob?stack=${saving?.id}&name=aif.jpg`, m.file, "image/jpeg");
       incomingAif = unpackAifJpeg(m.file);
     }
     if (m.type === "result") {
       ui.status("Unpacking depth…", "linked");
+      const meta = m.meta;
+      if (saving) {
+        const s = saving;
+        saving = null;
+        const fastMeta = { ...meta, fast: { compressed: m.compressed, pushMs: m.pushMs, finishMs: m.finishMs, finishWallMs: m.finishWallMs, packMs: m.packMs } };
+        s.uploads.push(fetch(`/api/blob?stack=${s.id}&name=depth.bin`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: m.file }));
+        s.uploads.push(fetch(`/api/meta?stack=${s.id}`, { method: "POST", body: JSON.stringify(fastMeta) }));
+        Promise.all(s.uploads).then(() => ui.log(`saved fast capture data/stacks/${s.id}`));
+      }
       const [res, aif] = await Promise.all([unpackResult(await m.file.arrayBuffer(), m.compressed), incomingAif]);
       incomingAif = null;
       const liveCount = live?.count ?? 0;
       stopLive();
-      const meta = m.meta;
       capture = { meta, result: res, colors: aif.rgb, framed: framedOnce && userMoved };
       $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
       $("s-wasm").textContent = `phone +${((m.finishWallMs ?? m.finishMs ?? 0) / 1000).toFixed(2)} s`;
@@ -426,7 +450,7 @@ $("b-sweep").addEventListener("click", () => {
     saving = SAVE ? { id, uploads: [] } : null;
   } else {
     pending = null;
-    saving = null;
+    saving = SAVE ? { id, uploads: [] } : null;
     startLive(phoneOrientation);
   }
   $("b-sweep").disabled = true;

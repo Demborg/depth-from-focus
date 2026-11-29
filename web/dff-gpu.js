@@ -1026,6 +1026,7 @@ class Session {
     const t0 = performance.now();
     const W = image.width ?? image.displayWidth, H = image.height ?? image.displayHeight;
     if (!this.m0) this.alloc(W, H);
+    else if (this.n === 0 && (this.W !== W || this.H !== H)) { this.free(); this.alloc(W, H); }
     const k = this.n, d = this.device;
     this.grow(k + 1);
 
