@@ -171,7 +171,9 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   raw ??= devServer && !onResult;
   sink ??= raw ? serverSink(id) : null;
   view3d.hide();
-  const highlight = document.getElementById("hl") ? makeHighlighter(document.getElementById("hl")) : null;
+  // Live CPU highlight does a ~18 ms GPU->CPU readback; skip it when paired (desktop already
+  // streams live 3D points) and throttle to every 6th frame when standalone to stay locked at 30 fps.
+  const highlight = ((raw || !onPoints) && document.getElementById("hl")) ? makeHighlighter(document.getElementById("hl")) : null;
   const tail = !raw && settle === 0;
   const maxTail = tail ? 14 : 0;
   const s0 = state.track.getSettings();
@@ -224,7 +226,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     }
     // Kick off the next focus step now so applyConstraints (~12 ms) overlaps highlight & worker post.
     if (i + 1 < n) pendingFocus = startFocus(i + 1);
-    if (!raw && (i & 1) === 0) highlight?.frame(bitmap);
+    if (!raw && (i % 6) === 0) highlight?.frame(bitmap);
     const st = state.track.getSettings();
     const f = {
       file: `${String(i).padStart(3, "0")}.jpg`,
