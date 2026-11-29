@@ -12,9 +12,10 @@
 import { createDff } from "./dff-gpu.js";
 import { laggedDiopters } from "./lag.js";
 
-const ready = createDff();
+let ready = null;
+const getDff = () => (ready ??= createDff());
 let seq = 0; // capture number (counted begins), echoed on results
-let session = null, opts = {}, lag = false, metas = [], queue = Promise.resolve();
+let session = null, opts = {}, lag = false, early = true, metas = [], queue = Promise.resolve();
 
 // Early points: a pixel is sent once its focus peak is >= R frames behind the sweep and its
 // sharpness has dropped below DROP x peak. MIN_CONF is stricter than the final threshold, since
@@ -30,19 +31,19 @@ async function streamDecided() {
 const step = (fn) => { queue = queue.then(fn).catch((e) => postMessage({ type: "error", message: String(e?.message ?? e) })); };
 
 onmessage = ({ data: m }) => {
-  if (m.type === "begin") step(async () => { await ready; seq++; session?.free(); session = null; metas = []; opts = m.opts ?? {}; lag = !!m.lag; });
+  if (m.type === "begin") step(async () => { await getDff(); seq++; session?.free(); session = null; metas = []; opts = m.opts ?? {}; lag = !!m.lag; early = m.early ?? true; });
   if (m.type === "frame") step(async () => {
-    const dff = await ready;
+    const dff = await getDff();
     const t = performance.now();
     session ??= dff.begin(opts);
     const n = await session.push(m.bitmap);
     m.bitmap.close();
     metas[m.i] = m.meta;
-    if (m.meta) await streamDecided();
+    if (early && m.meta) await streamDecided();
     postMessage({ type: "pushed", n, ms: performance.now() - t });
   });
   if (m.type === "finish") step(async () => {
-    await ready; // rethrows "WebGPU unavailable" rather than failing on the missing session
+    await getDff(); // rethrows "WebGPU unavailable" rather than failing on the missing session
     if (!session) throw new Error("no frames to compute depth from");
     const r = await session.finish(m.diopters);
     session = null; metas = [];

@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RemoteLink } from "./net/link.js";
 import { pairString, parsePairString } from "./net/signal.js";
+import { unpackPoints, unpackResult, unpackAifJpeg } from "./net/pack.js";
 import { laggedDiopters } from "./lag.js";
 import { focalPx, cloudMask, makeLevelTransform } from "./cloud.js";
 
@@ -294,10 +295,23 @@ async function replay(id) {
 }
 
 // ---------------------------------------------------------------- saving sweeps (dev server)
-// Served by the dev server (python3 server.py), every paired sweep is also written to
-// data/stacks/<id>/ like the phone's own dev captures, for replays and the demo video (demo.html).
+// On localhost, ticking "Save raw frames" (or ?raw) switches paired sweeps into raw archival mode
+// (60 full JPEGs + IMU telemetry written to data/stacks/<id>/ for replays and demo videos).
+// Otherwise paired sweeps compute full-res depth on the phone and stream live preview points +
+// the final depth map + one all-in-focus JPEG (~3x faster handheld capture, ~6x less bandwidth).
 const SAVE = ["localhost", "127.0.0.1"].includes(location.hostname);
+let wantRaw = SAVE && new URLSearchParams(location.search).has("raw");
+let phoneFastDepth = false;
+let incomingAif = null;
 let saving = null; // { id, uploads }
+if (SAVE && $("l-raw")) {
+  $("l-raw").hidden = false;
+  $("c-raw").checked = wantRaw;
+  $("c-raw").addEventListener("change", (e) => {
+    wantRaw = e.target.checked;
+    if (link.wire?.open) link.wire.send({ type: "config", raw: wantRaw });
+  });
+}
 function save(path, body, type) {
   if (!saving) return;
   saving.uploads.push(fetch(`/api/${path}`, { method: "POST", headers: { "Content-Type": type }, body })
@@ -312,7 +326,7 @@ const LINK_TEXT = { starting: "Starting…", waiting: "Waiting for phone", conne
 function phoneUrl(pairing) {
   // When running the local dev server on localhost, point the QR code at the HTTPS Pages capture
   // page so the phone can scan wirelessly (and gets a secure context for camera + IMU sensors),
-  // while WebRTC streams frames + IMU telemetry directly back to localhost over LAN to save.
+  // while WebRTC streams back directly over LAN.
   const u = new URL("capture.html", SAVE ? "https://demborg.se/depth-from-focus/" : location.href);
   u.hash = "pair=" + pairString(pairing);
   return u.href;
@@ -328,18 +342,58 @@ link.addEventListener("track", (e) => { $("preview").srcObject = e.detail; $("pr
 link.addEventListener("wire", (e) => {
   const wire = e.detail;
   wire.addEventListener("message", async ({ detail: m }) => {
-    if (m.type === "hello") phoneOrientation = m.orientation;
-    if (m.type === "hello") ui.log("phone:", m.settings?.width + "x" + m.settings?.height, m.orientation?.source ?? "no orientation");
+    if (m.type === "hello") {
+      phoneOrientation = m.orientation;
+      phoneFastDepth = !!m.fastDepth;
+      if (SAVE) wire.send({ type: "config", raw: wantRaw });
+      ui.log("phone:", m.settings?.width + "x" + m.settings?.height, m.orientation?.source ?? "no orientation", phoneFastDepth ? "(on-phone depth)" : "(raw frames)");
+    }
     if (m.type === "sweep-start") {
       if (m.orientation) phoneOrientation = m.orientation;
-      pending = newIngest({ lag: m.params?.settle === 0, orientation: phoneOrientation, frames: m.params?.n ?? 60 });
+      const raw = m.raw ?? !phoneFastDepth;
+      incomingAif = null;
+      if (raw) {
+        pending = newIngest({ lag: m.params?.settle === 0, orientation: phoneOrientation, frames: m.params?.n ?? 60 });
+        saving = SAVE ? { id: m.id, uploads: [] } : null;
+      } else {
+        pending = null;
+        saving = null;
+        startLive(phoneOrientation);
+      }
       $("b-sweep").disabled = true;
       $("prog").value = 0;
-      saving = SAVE ? { id: m.id, uploads: [] } : null;
       ui.status("Sweeping (from phone)…", "linked");
     }
     if (m.type === "progress") { $("prog").max = m.n; $("prog").value = m.k; }
-    if (m.type === "frame") { pending?.add(m.i, m.file, m.meta); save(`frame?stack=${saving?.id}&i=${m.i}`, m.file, "image/jpeg"); }
+    if (m.type === "points") {
+      const pts = unpackPoints(await m.file.arrayBuffer());
+      addLivePoints(pts);
+      $("s-wasm").textContent = `${(live?.count ?? 0).toLocaleString()} live points`;
+    }
+    if (m.type === "aif") {
+      incomingAif = unpackAifJpeg(m.file);
+    }
+    if (m.type === "result") {
+      ui.status("Unpacking depth…", "linked");
+      const [res, aif] = await Promise.all([unpackResult(await m.file.arrayBuffer(), m.compressed), incomingAif]);
+      incomingAif = null;
+      const liveCount = live?.count ?? 0;
+      stopLive();
+      const meta = m.meta;
+      capture = { meta, result: res, colors: aif.rgb, framed: framedOnce && userMoved };
+      $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
+      $("s-wasm").textContent = `phone +${((m.finishWallMs ?? m.finishMs ?? 0) / 1000).toFixed(2)} s`;
+      $("s-ori").textContent = meta.orientation ? meta.orientation.source.replace("Sensor", "") : "none";
+      ui.log(`${liveCount.toLocaleString()} live preview points, then refined ${res.w}x${res.h} (${(m.file.size / 1024).toFixed(0)} KB depth, ${m.packMs ?? 0} ms pack)`);
+      build();
+      ui.status("Phone linked", "linked");
+      $("b-sweep").disabled = false;
+    }
+    if (m.type === "frame") {
+      pending ??= newIngest({ lag: true, orientation: phoneOrientation, frames: 60 });
+      pending.add(m.i, m.file, m.meta);
+      save(`frame?stack=${saving?.id}&i=${m.i}`, m.file, "image/jpeg");
+    }
     if (m.type === "meta") {
       const meta = m.meta ?? JSON.parse(await m.file.text());
       const ingest = pending;
@@ -364,14 +418,22 @@ $("b-sweep").addEventListener("click", () => {
   if (!link.wire) return;
   const lo = +$("r-near").value / 100, hi = +$("r-far").value / 100;
   const n = lo < 0.2 ? 60 : 40;
-  pending = newIngest({ lag: true, orientation: phoneOrientation, frames: n });
+  const raw = wantRaw || !phoneFastDepth;
+  const id = new Date().toISOString().replace(/[:.]/g, "-");
+  incomingAif = null;
+  if (raw) {
+    pending = newIngest({ lag: true, orientation: phoneOrientation, frames: n });
+    saving = SAVE ? { id, uploads: [] } : null;
+  } else {
+    pending = null;
+    saving = null;
+    startLive(phoneOrientation);
+  }
   $("b-sweep").disabled = true;
   $("prog").value = 0;
   capture && (capture.framed = capture.framed); // keep the current view while re-capturing
-  const id = new Date().toISOString().replace(/[:.]/g, "-");
-  saving = SAVE ? { id, uploads: [] } : null;
   ui.status("Sweeping…", "linked");
-  link.wire.send({ type: "sweep", params: { n, lo, hi, settle: 0, skip: 0, id } });
+  link.wire.send({ type: "sweep", params: { n, lo, hi, settle: 0, skip: 0, id, raw } });
 });
 // ---------------------------------------------------------------- measuring
 // Click two points on the cloud to measure the straight-line distance between them (metres, in

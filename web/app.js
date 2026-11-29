@@ -2,7 +2,8 @@
 // driven remotely over Chrome DevTools Protocol (tools/cdp.mjs) as well as by buttons.
 import { CameraLink } from "./net/link.js";
 import { pairFromUrl } from "./net/signal.js";
-import { laggedDiopters } from "./lag.js";
+import { packPoints, packResult, packAifJpeg } from "./net/pack.js";
+import { laggedDiopters, PIXEL9_LAG_MS } from "./lag.js";
 import { createPhone3D } from "./phone3d.js";
 
 const out = document.getElementById("out");
@@ -158,42 +159,57 @@ const serverSink = (id) => devServer
     }
   : { frame: async () => {}, meta: async () => {} };
 
-async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, id, lock = true, spacing = "diopter", sink, onProgress } = {}) {
+async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, id, lock = true, spacing = "diopter", raw, sink, onProgress, onPoints, onResult } = {}) {
   if (!state.track) await start();
   const c = state.track.getCapabilities();
   if (!c.focusDistance) throw new Error("no focusDistance capability");
   lo ??= c.focusDistance.min;
   hi ??= c.focusDistance.max;
   id ??= new Date().toISOString().replace(/[:.]/g, "-");
-  sink ??= serverSink(id);
+  // Raw mode encodes & uploads full JPEGs (for dev stack archival); fast mode grabs straight
+  // from <video> at ~30 fps and lets the phone's WebGPU worker compute depth on raw frames.
+  raw ??= devServer && !onResult;
+  sink ??= raw ? serverSink(id) : null;
   view3d.hide();
   const highlight = document.getElementById("hl") ? makeHighlighter(document.getElementById("hl")) : null;
-  const local = localDepth.begin(n);
+  const tail = !raw && settle === 0;
+  const maxTail = tail ? 14 : 0;
+  const local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints });
   const locked = lock ? await lockAuto() : null;
   const s0 = state.track.getSettings();
-  const canvas = new OffscreenCanvas(s0.width, s0.height);
+  const canvas = raw ? new OffscreenCanvas(s0.width, s0.height) : null;
   const frames = [];
   const uploads = [];
   const t0 = performance.now();
-  const imuRec = recordImu(t0);
+  const imuRec = raw ? recordImu(t0) : null;
   // Park at the start and let it settle properly before the first frame.
   await setFocus(lo);
   await sleep(500);
-  for (let i = 0; i < n; i++) {
-    const u = i / Math.max(1, n - 1);
+  let tLastReq = 0;
+  for (let i = 0; i < n + maxTail; i++) {
+    const isTail = i >= n;
+    if (isTail && performance.now() - tLastReq >= PIXEL9_LAG_MS + 40) break;
+    const u = Math.min(i, n - 1) / Math.max(1, n - 1);
     // diopter spacing: uniform in 1/d, which is roughly uniform in defocus blur.
     const req = spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u;
     const ta = performance.now();
-    await setFocus(req);
+    if (!isTail) await setFocus(req);
     const tb = performance.now();
-    await sleep(settle);
+    if (i === n - 1) tLastReq = ta;
+    if (!isTail && settle > 0) await sleep(settle);
     let meta;
-    for (let k = 0; k <= skip; k++) meta = await nextFrame();
-    const blob = await grab(canvas, quality);
-    highlight?.frame(canvas);
-    const bitmapP = createImageBitmap(canvas);
+    for (let k = 0; k <= (isTail ? 0 : skip); k++) meta = await nextFrame();
+    let blob = null, bitmap;
+    if (raw) {
+      blob = await grab(canvas, quality);
+      highlight?.frame(canvas);
+      bitmap = await createImageBitmap(canvas);
+    } else {
+      bitmap = await createImageBitmap(video);
+      if ((i & 1) === 0) highlight?.frame(bitmap);
+    }
     const st = state.track.getSettings();
-    frames.push({
+    const f = {
       file: `${String(i).padStart(3, "0")}.jpg`,
       focus_requested: req,
       focus_reported: st.focusDistance,
@@ -204,25 +220,36 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       media_time: meta?.mediaTime,
       frame_ts: meta?.captureTime ?? meta?.presentationTime,
       expected_display_ts: meta?.expectedDisplayTime,
-    });
-    uploads.push(sink.frame(i, blob, frames[i]));
-    local.frame(i, await bitmapP, frames[i]);
-    onProgress?.(i + 1, n);
-    status(`sweeping ${i + 1}/${n}`);
-    log(`frame ${i + 1}/${n} req=${req.toFixed(3)} rep=${st.focusDistance}`);
+    };
+    frames.push(f);
+    if (raw && sink) uploads.push(sink.frame(i, blob, f));
+    local.frame(i, bitmap, f);
+    onProgress?.(Math.min(i + 1, n), n);
+    status(isTail ? `finishing…` : `sweeping ${i + 1}/${n}`);
+    log(`frame ${i + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
   }
-  const imu = imuRec.stop();
-  await Promise.all(uploads);
+  const imu = imuRec ? imuRec.stop() : null;
+  if (uploads.length) await Promise.all(uploads);
   const metaObj = {
-    id, width: canvas.width, height: canvas.height, params: { n, settle, skip, quality, lo, hi, spacing },
-    t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames, orientation: orientation.snapshot(), imu,
+    id, width: s0.width, height: s0.height, params: { n, settle, skip, quality, lo, hi, spacing, raw },
+    t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames, orientation: orientation.snapshot(),
+    ...(imu ? { imu } : {}),
   };
-  await sink.meta(metaObj);
+  if (raw && sink) await sink.meta(metaObj);
   highlight?.done();
-  log("sweep done", id, `${metaObj.total_ms.toFixed(0)} ms`);
+  log("sweep done", id, `${frames.length} frames in ${metaObj.total_ms.toFixed(0)} ms (${raw ? "raw" : "fast"})`);
   status("computing depth…");
-  local.finish(metaObj).then((r) => showResult(r, metaObj)).catch((e) => { log("depth failed", String(e)); status(`depth failed: ${e.message}`); });
-  return { id, total_ms: metaObj.total_ms };
+  local.finish(metaObj)
+    .then(async (r) => {
+      showResult(r, metaObj);
+      if (onResult) await onResult(r, metaObj);
+    })
+    .catch((e) => {
+      log("depth failed", String(e));
+      status(`depth failed: ${e.message}`);
+      if (onResult && pairedWire?.open) pairedWire.send({ type: "error", message: String(e) });
+    });
+  return { id, total_ms: metaObj.total_ms, frames: frames.length };
 }
 
 // On-device depth: the same WebGPU worker as the desktop viewer, fed each sweep frame as it is
@@ -246,13 +273,14 @@ const localDepth = (() => {
     return worker;
   };
   return {
-    begin(frames = 40) {
+    begin(frames = 40, { onPoints = null, early = false } = {}) {
       const w = get();
       let pushMs = 0;
       const mySeq = ++seq;
-      w.postMessage({ type: "begin", opts: { frames, ...urlOpts() }, lag: true });
+      w.postMessage({ type: "begin", opts: { frames, ...urlOpts() }, lag: true, early });
       const result = new Promise((res, rej) => {
         onMsg = (m) => {
+          if (m.type === "points") onPoints?.(m);
           if (m.type === "pushed") pushMs += m.ms;
           if (m.type === "result" && m.seq === mySeq) res({ ...m, pushMs });
           if (m.type === "error") rej(new Error(m.message));
@@ -266,8 +294,9 @@ const localDepth = (() => {
           const t = performance.now();
           w.postMessage({ type: "finish", diopters: lag ? laggedDiopters(meta.frames) : meta.frames.map((f) => 1 / f.focus_requested) });
           const r = await result;
-          log(`depth ${r.result.w}x${r.result.h}: ${(r.pushMs / 1000).toFixed(1)} s per-frame work, +${((performance.now() - t) / 1000).toFixed(2)} s after the sweep`);
-          return r;
+          const finishWallMs = performance.now() - t;
+          log(`depth ${r.result.w}x${r.result.h}: ${(r.pushMs / 1000).toFixed(1)} s per-frame work, +${(finishWallMs / 1000).toFixed(2)} s after the sweep`);
+          return { ...r, finishWallMs };
         },
       };
     },
@@ -463,12 +492,37 @@ function eulerToQuat(alpha, beta, gamma) {
 orientation.start();
 
 // Paired mode: opened from the viewer's QR (#pair=...). Streams the live preview to the viewer
-// and runs sweeps (triggered from either the viewer or the phone's Sweep button), sending frames
-// and full meta/IMU telemetry over the WebRTC data channel.
-let pairedWire = null;
+// and runs sweeps (triggered from either the viewer or the phone's Sweep button). By default the
+// phone computes WebGPU depth directly on raw camera frames and streams live preview points +
+// the final depth map + one all-in-focus JPEG; when `raw: true` (dev archival), it sends full
+// sweep JPEGs + IMU telemetry instead.
+let pairedWire = null, pairedWantRaw = false;
 const pairedSink = (wire) => ({
   frame: async (i, blob, meta) => wire.send({ type: "frame", i, meta }, blob),
   meta: async (obj) => wire.send({ type: "meta" }, new Blob([JSON.stringify(obj)], { type: "application/json" })),
+});
+const pairedFastHooks = (wire) => ({
+  onPoints(d) {
+    if (!wire.open) return;
+    const { count, blob } = packPoints(d);
+    wire.send({ type: "points", w: d.w, h: d.h, count }, blob);
+  },
+  async onResult({ result, colours, pushMs, finishWallMs }, meta) {
+    if (!wire.open) return;
+    const t0 = performance.now();
+    const [aifBlob, packed] = await Promise.all([
+      packAifJpeg(colours, result.w, result.h),
+      packResult(result),
+    ]);
+    const packMs = Math.round(performance.now() - t0);
+    log(`wire send: aif ${(aifBlob.size / 1024).toFixed(0)} KB + depth ${(packed.blob.size / 1024).toFixed(0)} KB (${packMs} ms pack)`);
+    wire.send({ type: "aif", w: result.w, h: result.h }, aifBlob);
+    const { imu, ...wireMeta } = meta;
+    wire.send(
+      { type: "result", w: result.w, h: result.h, compressed: packed.compressed, meta: wireMeta, pushMs, finishMs: result.finishMs, finishWallMs, packMs },
+      packed.blob
+    );
+  },
 });
 async function startPaired(pairing) {
   const info = await start();
@@ -478,11 +532,17 @@ async function startPaired(pairing) {
   link.addEventListener("wire", (e) => {
     const wire = (pairedWire = e.detail);
     const send = (m) => wire.send(m);
-    send({ type: "hello", caps: info.capabilities, settings: info.settings, orientation: orientation.snapshot() });
+    send({ type: "hello", caps: info.capabilities, settings: info.settings, orientation: orientation.snapshot(), fastDepth: true });
     wire.addEventListener("message", async ({ detail: m }) => {
+      if (m.type === "config") pairedWantRaw = !!m.raw;
       if (m.type === "sweep") {
+        const raw = !!m.params?.raw;
         try {
-          await sweep({ ...m.params, sink: pairedSink(wire), onProgress: (k, n) => send({ type: "progress", k, n }) });
+          await sweep({
+            ...m.params, raw,
+            ...(raw ? { sink: pairedSink(wire) } : pairedFastHooks(wire)),
+            onProgress: (k, n) => send({ type: "progress", k, n }),
+          });
         } catch (err) {
           send({ type: "error", message: String(err) });
         }
@@ -508,16 +568,20 @@ if (pairing) {
   start().catch((e) => { syncSweepBtn(); status("tap to start camera"); log("auto-start:", String(e)); });
 }
 // The same fast continuous sweep the viewer asks for (lens lag is corrected afterwards).
-// When paired over WebRTC, tapping Sweep on the phone also streams & saves to the desktop viewer.
+// When paired over WebRTC, tapping Sweep on the phone also streams live points + result to desktop.
 sweepBtn.onclick = () => {
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
   const params = { n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0 };
   if (pairedWire?.open) {
     const wire = pairedWire;
+    const raw = pairedWantRaw;
     const id = new Date().toISOString().replace(/[:.]/g, "-");
-    wire.send({ type: "sweep-start", id, params, orientation: orientation.snapshot() });
-    return sweep({ ...params, id, sink: pairedSink(wire), onProgress: (k, n) => wire.send({ type: "progress", k, n }) })
-      .catch((err) => { wire.send({ type: "error", message: String(err) }); log("ERR", String(err)); });
+    wire.send({ type: "sweep-start", id, params: { ...params, raw }, orientation: orientation.snapshot(), raw });
+    return sweep({
+      ...params, id, raw,
+      ...(raw ? { sink: pairedSink(wire) } : pairedFastHooks(wire)),
+      onProgress: (k, n) => wire.send({ type: "progress", k, n }),
+    }).catch((err) => { wire.send({ type: "error", message: String(err) }); log("ERR", String(err)); });
   }
   return sweep(params).catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
 };

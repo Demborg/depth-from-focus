@@ -340,8 +340,8 @@ struct U { k: u32, last: u32 }
   if (abs(det) > 1e-12) {
     let inv = -1.0 / det;
     tr.x = clamp(tr.x + clamp((c00 * g0 + c01 * g1 + c02 * g2) * inv, -0.02, 0.02), 0.96, 1.04);
-    tr.y = clamp(tr.y + clamp((c01 * g0 + c11 * g1 + c12 * g2) * inv, -0.75, 0.75), -0.75, 0.75);
-    tr.z = clamp(tr.z + clamp((c02 * g0 + c12 * g1 + c22 * g2) * inv, -0.75, 0.75), -0.75, 0.75);
+    tr.y = clamp(tr.y + clamp((c01 * g0 + c11 * g1 + c12 * g2) * inv, -2.5, 2.5), -4.0, 4.0);
+    tr.z = clamp(tr.z + clamp((c02 * g0 + c12 * g1 + c22 * g2) * inv, -2.5, 2.5), -4.0, 4.0);
   }
   if (u.last != 0u) {
     let prev = xform[u.k - 1u];
@@ -1080,8 +1080,10 @@ class Session {
       this.dispatch(pass, "gnStep", this.g.gn1, 1);
     } else {
       const gAcc = this.g.gnAccum[k & 1];
-      this.dispatch(pass, "gnAccum", gAcc, 1);
-      this.dispatch(pass, "gnStep", this.g.gn0, 1);
+      for (let it = 0; it < 5; it++) {
+        this.dispatch(pass, "gnAccum", gAcc, 1);
+        this.dispatch(pass, "gnStep", this.g.gn0, 1);
+      }
       this.dispatch(pass, "gnAccum", gAcc, 1);
       this.dispatch(pass, "gnStep", this.g.gn1, 1);
     }
