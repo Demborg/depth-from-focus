@@ -175,6 +175,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   const frames = [];
   const uploads = [];
   const t0 = performance.now();
+  const imuRec = recordImu(t0);
   // Park at the start and let it settle properly before the first frame.
   await setFocus(lo);
   await sleep(500);
@@ -201,6 +202,8 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       t_apply_ms: tb - ta,
       t_ms: performance.now() - t0,
       media_time: meta?.mediaTime,
+      frame_ts: meta?.captureTime ?? meta?.presentationTime,
+      expected_display_ts: meta?.expectedDisplayTime,
     });
     uploads.push(sink.frame(i, blob, frames[i]));
     local.frame(i, await bitmapP, frames[i]);
@@ -208,10 +211,11 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     status(`sweeping ${i + 1}/${n}`);
     log(`frame ${i + 1}/${n} req=${req.toFixed(3)} rep=${st.focusDistance}`);
   }
+  const imu = imuRec.stop();
   await Promise.all(uploads);
   const metaObj = {
     id, width: canvas.width, height: canvas.height, params: { n, settle, skip, quality, lo, hi, spacing },
-    total_ms: performance.now() - t0, locked, caps: caps(), frames, orientation: orientation.snapshot(),
+    t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames, orientation: orientation.snapshot(), imu,
   };
   await sink.meta(metaObj);
   highlight?.done();
@@ -383,11 +387,14 @@ async function settleProbe({ a, b, frames = 20, crop = 256 } = {}) {
 // rotating device coordinates (x right, y up, z out of the screen) into Earth coordinates
 // (x east, y north, z up). Falls back to the deviceorientationabsolute event (Euler angles).
 const orientation = {
-  q: null, source: null, samples: 0,
+  q: null, source: null, samples: 0, onReading: null,
   start() {
     try {
-      const s = new AbsoluteOrientationSensor({ frequency: 30, referenceFrame: "device" });
-      s.addEventListener("reading", () => { this.q = [...s.quaternion]; this.source = "AbsoluteOrientationSensor"; this.samples++; });
+      const s = new AbsoluteOrientationSensor({ frequency: 60, referenceFrame: "device" });
+      s.addEventListener("reading", () => {
+        this.q = [...s.quaternion]; this.source = "AbsoluteOrientationSensor"; this.samples++;
+        this.onReading?.(this.q, s.timestamp);
+      });
       s.addEventListener("error", (e) => { log("orientation sensor:", e.error?.name); this.fallback(); });
       s.start();
     } catch (e) {
@@ -398,10 +405,49 @@ const orientation = {
     addEventListener("deviceorientationabsolute", (e) => {
       if (e.alpha == null) return;
       this.q = eulerToQuat(e.alpha, e.beta, e.gamma); this.source = "deviceorientationabsolute"; this.samples++;
+      this.onReading?.(this.q, e.timeStamp);
     });
   },
   snapshot() { return this.q ? { quaternion: this.q, source: this.source, screen: screen.orientation?.type, angle: screen.orientation?.angle ?? 0 } : null; },
 };
+
+// High-rate IMU telemetry recorder (only active during a sweep; saved in meta.json for offline
+// alignment/motion experiments without affecting the live depth pipeline).
+function recordImu(t0) {
+  const data = { t0_ms: t0, screenAngle: screen.orientation?.angle ?? 0, absOri: [], relOri: [], gyro: [], linAcc: [], acc: [], dm: [], errors: {} };
+  const sensors = [];
+  const add = (key, Ctor, opts, read) => {
+    if (typeof Ctor !== "function") { data.errors[key] = "unsupported"; return; }
+    try {
+      const s = new Ctor(opts);
+      s.addEventListener("reading", () => data[key].push([+(performance.now() - t0).toFixed(2), s.timestamp, ...read(s)]));
+      s.addEventListener("error", (e) => { data.errors[key] = e.error?.name ?? String(e); });
+      s.start();
+      sensors.push(s);
+    } catch (e) {
+      data.errors[key] = e.name ?? String(e);
+    }
+  };
+  add("relOri", window.RelativeOrientationSensor, { frequency: 60, referenceFrame: "device" }, (s) => [...s.quaternion]);
+  add("gyro", window.Gyroscope, { frequency: 60, referenceFrame: "device" }, (s) => [s.x, s.y, s.z]);
+  add("linAcc", window.LinearAccelerationSensor, { frequency: 60, referenceFrame: "device" }, (s) => [s.x, s.y, s.z]);
+  add("acc", window.Accelerometer, { frequency: 60, referenceFrame: "device" }, (s) => [s.x, s.y, s.z]);
+  const onDm = (e) => {
+    const a = e.acceleration, g = e.accelerationIncludingGravity, r = e.rotationRate;
+    data.dm.push([+(performance.now() - t0).toFixed(2), e.timeStamp, a?.x, a?.y, a?.z, g?.x, g?.y, g?.z, r?.alpha, r?.beta, r?.gamma]);
+  };
+  addEventListener("devicemotion", onDm);
+  orientation.onReading = (q, ts) => data.absOri.push([+(performance.now() - t0).toFixed(2), ts, ...q]);
+  return {
+    stop() {
+      orientation.onReading = null;
+      removeEventListener("devicemotion", onDm);
+      for (const s of sensors) { try { s.stop(); } catch {} }
+      log(`imu: relOri=${data.relOri.length} absOri=${data.absOri.length} gyro=${data.gyro.length} linAcc=${data.linAcc.length} acc=${data.acc.length} dm=${data.dm.length}`);
+      return data;
+    },
+  };
+}
 
 // W3C DeviceOrientation Z-X'-Y'' intrinsic angles (degrees) -> quaternion [x, y, z, w].
 function eulerToQuat(alpha, beta, gamma) {
@@ -417,24 +463,26 @@ function eulerToQuat(alpha, beta, gamma) {
 orientation.start();
 
 // Paired mode: opened from the viewer's QR (#pair=...). Streams the live preview to the viewer
-// and runs sweeps on its command, sending frames over the WebRTC data channel.
+// and runs sweeps (triggered from either the viewer or the phone's Sweep button), sending frames
+// and full meta/IMU telemetry over the WebRTC data channel.
+let pairedWire = null;
+const pairedSink = (wire) => ({
+  frame: async (i, blob, meta) => wire.send({ type: "frame", i, meta }, blob),
+  meta: async (obj) => wire.send({ type: "meta" }, new Blob([JSON.stringify(obj)], { type: "application/json" })),
+});
 async function startPaired(pairing) {
   const info = await start();
   log("pairing with viewer…");
   const link = new CameraLink(pairing, state.stream);
   link.addEventListener("state", () => log("link:", link.state));
   link.addEventListener("wire", (e) => {
-    const wire = e.detail;
+    const wire = (pairedWire = e.detail);
     const send = (m) => wire.send(m);
     send({ type: "hello", caps: info.capabilities, settings: info.settings, orientation: orientation.snapshot() });
     wire.addEventListener("message", async ({ detail: m }) => {
       if (m.type === "sweep") {
         try {
-          const sink = {
-            frame: async (i, blob, meta) => wire.send({ type: "frame", i, meta }, blob),
-            meta: async (obj) => send({ type: "meta", meta: obj }),
-          };
-          await sweep({ ...m.params, sink, onProgress: (k, n) => send({ type: "progress", k, n }) });
+          await sweep({ ...m.params, sink: pairedSink(wire), onProgress: (k, n) => send({ type: "progress", k, n }) });
         } catch (err) {
           send({ type: "error", message: String(err) });
         }
@@ -460,6 +508,18 @@ if (pairing) {
   start().catch((e) => { syncSweepBtn(); status("tap to start camera"); log("auto-start:", String(e)); });
 }
 // The same fast continuous sweep the viewer asks for (lens lag is corrected afterwards).
-sweepBtn.onclick = () => (cameraLive() ? sweep({ n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0 }) : start()).catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
+// When paired over WebRTC, tapping Sweep on the phone also streams & saves to the desktop viewer.
+sweepBtn.onclick = () => {
+  if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
+  const params = { n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0 };
+  if (pairedWire?.open) {
+    const wire = pairedWire;
+    const id = new Date().toISOString().replace(/[:.]/g, "-");
+    wire.send({ type: "sweep-start", id, params, orientation: orientation.snapshot() });
+    return sweep({ ...params, id, sink: pairedSink(wire), onProgress: (k, n) => wire.send({ type: "progress", k, n }) })
+      .catch((err) => { wire.send({ type: "error", message: String(err) }); log("ERR", String(err)); });
+  }
+  return sweep(params).catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
+};
 window.addEventListener("error", (e) => remoteLog({ kind: "error", msg: String(e.message) }));
 remoteLog({ kind: "loaded", ua: navigator.userAgent });

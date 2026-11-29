@@ -310,7 +310,10 @@ const link = new RemoteLink();
 const LINK_TEXT = { starting: "Starting…", waiting: "Waiting for phone", connecting: "Linking…", linked: "Phone linked", error: "No pairing broker" };
 
 function phoneUrl(pairing) {
-  const u = new URL("capture.html", location.href);
+  // When running the local dev server on localhost, point the QR code at the HTTPS Pages capture
+  // page so the phone can scan wirelessly (and gets a secure context for camera + IMU sensors),
+  // while WebRTC streams frames + IMU telemetry directly back to localhost over LAN to save.
+  const u = new URL("capture.html", SAVE ? "https://demborg.se/depth-from-focus/" : location.href);
   u.hash = "pair=" + pairString(pairing);
   return u.href;
 }
@@ -327,20 +330,29 @@ link.addEventListener("wire", (e) => {
   wire.addEventListener("message", async ({ detail: m }) => {
     if (m.type === "hello") phoneOrientation = m.orientation;
     if (m.type === "hello") ui.log("phone:", m.settings?.width + "x" + m.settings?.height, m.orientation?.source ?? "no orientation");
+    if (m.type === "sweep-start") {
+      if (m.orientation) phoneOrientation = m.orientation;
+      pending = newIngest({ lag: m.params?.settle === 0, orientation: phoneOrientation, frames: m.params?.n ?? 60 });
+      $("b-sweep").disabled = true;
+      $("prog").value = 0;
+      saving = SAVE ? { id: m.id, uploads: [] } : null;
+      ui.status("Sweeping (from phone)…", "linked");
+    }
     if (m.type === "progress") { $("prog").max = m.n; $("prog").value = m.k; }
-    if (m.type === "frame") { pending.add(m.i, m.file, m.meta); save(`frame?stack=${saving?.id}&i=${m.i}`, m.file, "image/jpeg"); }
+    if (m.type === "frame") { pending?.add(m.i, m.file, m.meta); save(`frame?stack=${saving?.id}&i=${m.i}`, m.file, "image/jpeg"); }
     if (m.type === "meta") {
+      const meta = m.meta ?? JSON.parse(await m.file.text());
       const ingest = pending;
       pending = null;
       if (saving) {
         const s = saving;
         saving = null;
-        s.uploads.push(fetch(`/api/meta?stack=${s.id}`, { method: "POST", body: JSON.stringify(m.meta) }));
+        s.uploads.push(fetch(`/api/meta?stack=${s.id}`, { method: "POST", body: JSON.stringify(meta) }));
         Promise.all(s.uploads).then(() => ui.log(`saved data/stacks/${s.id} · demo: demo.html?stack=${s.id}`));
       }
       ui.status("Computing depth…", "linked");
       await new Promise((r) => setTimeout(r, 20));
-      await ingest.finish(m.meta);
+      await ingest?.finish(meta);
       ui.status("Phone linked", "linked");
       $("b-sweep").disabled = false;
     }
