@@ -463,14 +463,26 @@ ${FIELD_CURVATURE}
   if (k + u.r > u.n - 1u || V(id.x, id.y, u.n - 1u) > u.drop * st.z) { return; }
   let conf = st.z / max(st.x / f32(u.n), 1e-9);
   if (conf < u.minConf) { return; }
-  let lo = select(0u, k - u.r, k >= u.r); let hi = k + u.r;
-  var base = 3.4e38;
-  for (var j = lo; j <= hi; j++) { base = min(base, V(id.x, id.y, j)); }
-  var sw = 0.0; var sd = 0.0; var sk = 0.0;
-  for (var j = lo; j <= hi; j++) {
+  // Contiguous half-maximum main-lobe centroid: weights vanish smoothly to 0 at lobe edges so
+  // depth is C^0-continuous across k -> k+1 focal-step boundaries (no terraced cracks).
+  let thresh = st.y + 0.50 * (st.z - st.y);
+  let dd0 = 0.5 * abs(labels[min(k + 1u, u.n - 1u)] - labels[select(0u, k - 1u, k > 0u)]);
+  var sw = max(st.z - thresh, 0.0) * dd0;
+  var sd = sw * labels[k];
+  var sk = sw * f32(k);
+  for (var o = 1u; o <= k; o++) {
+    let j = k - o;
+    let v = V(id.x, id.y, j);
+    if (v <= thresh) { break; }
     let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
-    let dd = 0.5 * abs(labels[jR] - labels[jL]);
-    let w = max(V(id.x, id.y, j) - base, 0.0) * dd;
+    let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
+    sw += w; sd += w * labels[j]; sk += w * f32(j);
+  }
+  for (var j = k + 1u; j < u.n; j++) {
+    let v = V(id.x, id.y, j);
+    if (v <= thresh) { break; }
+    let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
+    let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
     sw += w; sd += w * labels[j]; sk += w * f32(j);
   }
   let d = fieldCurve(select(labels[k], sd / sw, sw > 0.0), id.x, id.y, u.w, u.h);
@@ -728,10 +740,11 @@ ${FIELD_CURVATURE}
   let px = f32(id.x) - cx; let py = f32(id.y) - cy;
   let maxX = f32(u.w - 1u) - u.rim; let maxY = f32(u.h - 1u) - u.rim;
   var oob = false;
-  var best = -3.4e38; var k = 0u;
+  var best = -3.4e38; var vmin = 3.4e38; var k = 0u;
   for (var j = 0u; j < u.n; j++) {
     let v = V(id.x, id.y, j);
     if (v > best) { best = v; k = j; }
+    vmin = min(vmin, v);
     let tr = xform[j];
     let wx = cx + px * tr.x + tr.y * u.qscale;
     let wy = cy + py * tr.x + tr.z * u.qscale;
@@ -748,14 +761,27 @@ ${FIELD_CURVATURE}
     let i0 = min(u32(max(t, 0.0)), u.n - 1u); let i1 = min(i0 + 1u, u.n - 1u); let f = t - f32(i0);
     d = labels[i0] * (1.0 - f) + labels[i1] * f;
   } else {
-    let lo = select(0u, k - u.r, k >= u.r); let hi = min(k + u.r, u.n - 1u);
-    var base = 3.4e38;
-    for (var j = lo; j <= hi; j++) { base = min(base, V(id.x, id.y, j)); }
-    var sw = 0.0; var sd = 0.0; var sk = 0.0;
-    for (var j = lo; j <= hi; j++) {
+    // Contiguous half-maximum main-lobe centroid: walking left/right from k while V > thresh
+    // makes weights vanish smoothly at lobe edges, eliminating k -> k+1 focal-step contour cracks
+    // while staying immune to secondary occlusion peaks and adapting automatically to wide DOF.
+    let thresh = vmin + 0.50 * (best - vmin);
+    let dd0 = 0.5 * abs(labels[min(k + 1u, u.n - 1u)] - labels[select(0u, k - 1u, k > 0u)]);
+    var sw = max(best - thresh, 0.0) * dd0;
+    var sd = sw * labels[k];
+    var sk = sw * f32(k);
+    for (var o = 1u; o <= k; o++) {
+      let j = k - o;
+      let v = V(id.x, id.y, j);
+      if (v <= thresh) { break; }
       let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
-      let dd = 0.5 * abs(labels[jR] - labels[jL]);
-      let w = max(V(id.x, id.y, j) - base, 0.0) * dd;
+      let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
+      sw += w; sd += w * labels[j]; sk += w * f32(j);
+    }
+    for (var j = k + 1u; j < u.n; j++) {
+      let v = V(id.x, id.y, j);
+      if (v <= thresh) { break; }
+      let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
+      let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
       sw += w; sd += w * labels[j]; sk += w * f32(j);
     }
     if (sw > 0.0) { d = sd / sw; t = sk / sw; }
