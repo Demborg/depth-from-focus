@@ -239,59 +239,54 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   raw ??= devServer && !onResult;
   sink ??= raw ? serverSink(id) : null;
   view3d.hide();
-  // Live CPU highlight does a ~18 ms GPU->CPU readback; skip it when paired (desktop already
-  // streams live 3D points) and throttle to every 6th frame when standalone to stay locked at 30 fps.
-  const highlight = ((raw || !onPoints) && document.getElementById("hl")) ? makeHighlighter(document.getElementById("hl")) : null;
   const fast60 = !raw && settle === 0 && skip === 0;
   const tail = !raw && settle === 0;
   const maxTail = fast60 ? 28 : (tail ? 14 : 0);
   const s0 = state.track.getSettings();
-  const vW = video.videoWidth || s0.width, vH = video.videoHeight || s0.height;
+  let vW = video.videoWidth || s0.width, vH = video.videoHeight || s0.height;
+  // Live CPU highlight does a ~18 ms GPU->CPU readback; skip it during 60 fps fast sweeps
+  // (and when paired) so the main thread never stalls the 16.7 ms frame budget.
+  const highlight = (!fast60 && (raw || !onPoints) && document.getElementById("hl")) ? makeHighlighter(document.getElementById("hl")) : null;
   sweeping = true;
   syncSweepBtn();
   let imuRec = null, local = null, metaObj = null;
   try {
-    // Start GPU volume allocation now so it overlaps the park-at-lo settle cleanly.
-    local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
     const canvas = raw ? new OffscreenCanvas(vW, vH) : null;
     const frames = [];
     const uploads = [];
     const t0 = performance.now();
     imuRec = raw ? recordImu(t0) : null;
-    // Park at the start and let the lens settle. For fast 60 fps sweeps, test FPS after focus
-    // lock and after exposure lock: Android Chrome's Camera2 manual-exposure mode can force
-    // SENSOR_FRAME_DURATION to 33 ms (30 fps), in which case we try re-applying frameRate: 60
-    // and fall back to continuous exposure to keep true 60 fps.
+    // Park at lo and lock exposure. Android Chrome's Camera2 manual-exposure mode resets
+    // frame duration to 33 ms (30 fps), so immediately re-apply width/height/frameRate: 60
+    // (keeping 1080p) before pre-allocating the GPU volume.
     await setFocus(lo);
-    let locked = null, focusFps = null, expFps = null, lockedFps = null, expMode = "locked";
+    let locked = null, lockedFps = null, expMode = "locked";
     if (fast60) {
-      await sleep(160);
-      focusFps = await measureFps(5);
       if (lock) {
         locked = await lockAuto({ maxExpMs: 15 });
-        await sleep(80);
-        expFps = await measureFps(5);
-        lockedFps = expFps;
-        if (focusFps.fps >= 45 && expFps.fps < 45) {
-          try { await state.track.applyConstraints({ frameRate: { ideal: 60 } }); } catch {}
-          await sleep(60);
-          lockedFps = await measureFps(4);
-          if (lockedFps.fps >= 45) {
-            expMode = "locked+reFps";
-          } else {
-            // Manual exposure forced 30 fps in Android Camera2: revert to continuous AE for 60 fps
-            // (Weber-contrast ML in dff-gpu.js tolerates small AE shifts cleanly).
-            try { await state.track.applyConstraints({ advanced: [{ exposureMode: "continuous" }] }); } catch {}
-            await sleep(80);
-            lockedFps = await measureFps(4);
-            expMode = "autoFor60";
-          }
-        }
+        try {
+          await state.track.applyConstraints({
+            width: { ideal: Math.max(vW, vH) }, height: { ideal: Math.min(vW, vH) }, frameRate: { ideal: 60 },
+          });
+          expMode = "locked+reFps";
+        } catch {}
       } else {
-        lockedFps = focusFps;
         expMode = "unlocked";
       }
+      await nextFrame();
+      const s1 = state.track.getSettings();
+      vW = video.videoWidth || s1.width; vH = video.videoHeight || s1.height;
+      local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: true, width: vW, height: vH });
+      await sleep(280);
+      lockedFps = await measureFps(5);
+      if (lock && (state.startFps?.fps ?? 0) >= 45 && lockedFps.fps < 45) {
+        try { await state.track.applyConstraints({ advanced: [{ exposureMode: "continuous" }] }); } catch {}
+        await sleep(80);
+        lockedFps = await measureFps(4);
+        expMode = "autoFor60";
+      }
     } else {
+      local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
       locked = lock ? await lockAuto() : null;
       await sleep(500);
     }
@@ -300,9 +295,9 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     let focusCmds = null;
     const tSweep0 = performance.now();
     if (fast60) {
-      // Decoupled continuous sweep: grab every camera frame at native FPS (up to 60 fps) while
-      // driving applyConstraints(focusDistance) asynchronously in parallel (~50 Hz) so ~20 ms
-      // applyConstraints latency never throttles a 16.7 ms 60 fps camera stream.
+      // Decoupled continuous sweep: grab every camera frame at native FPS (up to 60 fps) using
+      // zero-copy VideoFrame while pacing applyConstraints(focusDistance) at ~30 Hz (32 ms/step)
+      // so Camera2 never stalls mid-sweep while the VCM lens glides smoothly through focus.
       const frameMs = Math.min(40, Math.max(15, lockedFps?.med || 33.3));
       const sweepMs = Math.max(650, n * frameMs);
       const maxFrames = n + maxTail + 12;
@@ -317,18 +312,27 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
           const tb = performance.now();
           focusCmds.push({ t_req_ms: ta - t0, focus_requested: req, t_apply_ms: tb - ta });
           if (u >= 1) { tLastReq = ta; break; }
-          if (tb - ta < 12) await sleep(12 - (tb - ta));
+          const dt = tb - ta;
+          if (dt < 32) await sleep(32 - dt);
         }
         focusDone = true;
       })();
+      let useVf = typeof VideoFrame === "function";
       for (let i = 0; i < maxFrames; i++) {
         const meta = await nextFrame();
         const now = performance.now();
         const isTail = focusDone;
         if (isTail && now - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
         const tGrab = now - t0;
-        const bitmap = await createImageBitmap(video);
-        if ((i % 6) === 0) highlight?.frame(bitmap);
+        let frameObj = null;
+        if (useVf) {
+          try {
+            const vf = new VideoFrame(video);
+            if (vf.displayWidth === vW && vf.displayHeight === vH) frameObj = vf;
+            else { vf.close(); useVf = false; }
+          } catch { useVf = false; }
+        }
+        if (!frameObj) frameObj = await createImageBitmap(video);
         const st = state.track.getSettings();
         const lastCmd = focusCmds[focusCmds.length - 1];
         const f = {
@@ -344,7 +348,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
           expected_display_ts: meta?.expectedDisplayTime,
         };
         frames.push(f);
-        local.frame(i, bitmap, f);
+        local.frame(i, frameObj, f);
         const prog = focusDone ? n : Math.min(n, Math.round(((now - tSweep0) / sweepMs) * n));
         onProgress?.(prog, n);
         status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round((prog / n) * 100))}%`);
@@ -418,15 +422,14 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       if (a.t_grab_ms != null && b.t_grab_ms != null) dtGrab.push(b.t_grab_ms - a.t_grab_ms);
     }
     const dm = statsMs(dtMedia), dg = statsMs(dtGrab);
+    const bigGaps = dtMedia.filter((v) => v > 25).sort((a, b) => b - a).slice(0, 6).map((v) => +v.toFixed(1));
     const applySt = statsMs((focusCmds ?? frames).map((x) => x.t_apply_ms).filter((v) => v > 0));
     const perf = {
       startFps: state.startFps?.fps ?? 0,
-      focusFps: focusFps?.fps ?? 0,
-      expFps: expFps?.fps ?? 0,
       lockedFps: lockedFps?.fps ?? 0,
       expMode,
       sweepFps: dm.med > 0 ? +(1000 / dm.med).toFixed(1) : 0,
-      dtMedia: dm, dtGrab: dg,
+      dtMedia: dm, dtGrab: dg, bigGaps,
       frames: frames.length,
       cmds: focusCmds ? focusCmds.length - 1 : frames.length,
       applyMs: applySt,
