@@ -103,6 +103,15 @@ async function start({ width = 1920, height = 1080 } = {}) {
   return info;
 }
 
+function stopCamera() {
+  if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
+  state.stream = null;
+  state.track = null;
+  video.pause();
+  video.srcObject = null;
+  syncSweepBtn();
+}
+
 function caps() {
   const t = state.track;
   return { label: t.label, capabilities: t.getCapabilities(), settings: t.getSettings() };
@@ -228,7 +237,8 @@ let sweeping = false, computing = false;
 
 async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, id, lock = true, spacing = "diopter", raw, sink, onProgress, onPoints, onResult } = {}) {
   if (sweeping || computing) throw new Error("sweep already in progress");
-  if (!state.track) await start();
+  if (!cameraLive()) await start();
+  else if (video.paused) { await video.play(); await nextFrame(); }
   const c = state.track.getCapabilities();
   if (!c.focusDistance) throw new Error("no focusDistance capability");
   lo ??= c.focusDistance.min;
@@ -546,6 +556,10 @@ function updateHint3d() {
   else h.textContent = "drag to orbit · pinch to zoom · double-tap to reset";
 }
 function showResult({ result, colours }, meta) {
+  // Release camera hardware while inspecting 3D standalone (frees ISP/GPU/battery);
+  // when paired over WebRTC, keep the track alive for desktop preview and pause local <video>.
+  if (!pairing && !pairedWire) stopCamera();
+  else video.pause();
   const capOri = captureOrientation(meta);
   const { points } = view3d.show(result, colours, { screenAngle: capOri?.angle ?? 0, orientation: capOri });
   stage.classList.add("in3d");
@@ -559,8 +573,6 @@ function showResult({ result, colours }, meta) {
   log(`3D view: ${points.toLocaleString()} points`);
 }
 function showCamera() {
-  setTimeout(fitStage);
-  status("ready");
   view3d.hide();
   stage.classList.remove("in3d");
   document.getElementById("legend").hidden = false;
@@ -568,6 +580,14 @@ function showCamera() {
   document.getElementById("bar").hidden = false;
   document.getElementById("hint3d").hidden = true;
   document.getElementById("b-mclear").hidden = true;
+  if (!cameraLive()) {
+    status("starting camera…");
+    start().catch((e) => { syncSweepBtn(); status("tap to start camera"); log("ERR", String(e)); });
+  } else {
+    video.play().catch(() => {});
+    setTimeout(fitStage);
+    status("ready");
+  }
 }
 const setPressed = (id, on) => {
   const b = document.getElementById(id);
