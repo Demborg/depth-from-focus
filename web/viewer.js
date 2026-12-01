@@ -493,7 +493,7 @@ link.addEventListener("wire", (e) => {
 $("b-sweep").addEventListener("click", () => {
   if (!link.wire) return;
   const lo = +$("r-near").value / 100, hi = +$("r-far").value / 100;
-  const n = lo < 0.2 ? 60 : 40;
+  const n = lo < 0.2 ? 48 : 40;
   const raw = wantRaw || !phoneFastDepth;
   const id = new Date().toISOString().replace(/[:.]/g, "-");
   incomingAif = null;

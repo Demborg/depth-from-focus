@@ -63,56 +63,43 @@ function statsMs(arr) {
   return { med: +s[s.length >> 1].toFixed(1), min: +s[0].toFixed(1), max: +s[s.length - 1].toFixed(1) };
 }
 
-async function measureFps(samples = 6) {
-  const dts = [];
-  let prev = await nextFrame(), prevT = performance.now();
-  for (let i = 0; i < samples; i++) {
-    const cur = await nextFrame(), curT = performance.now();
-    const dt = (cur?.mediaTime != null && prev?.mediaTime != null && cur.mediaTime > prev.mediaTime)
-      ? (cur.mediaTime - prev.mediaTime) * 1000 : curT - prevT;
-    if (dt > 1 && dt < 500) dts.push(dt);
-    prev = cur; prevT = curT;
-  }
-  const st = statsMs(dts);
-  return { fps: st.med > 0 ? +(1000 / st.med).toFixed(1) : 0, ...st };
-}
-
+let starting = null;
 async function start({ width = 1920, height = 1080 } = {}) {
-  if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
-  const baseVideo = { facingMode: { exact: "environment" }, width: { ideal: width }, height: { ideal: height } };
-  // Requesting min: 55 makes Android Camera2 pick the fixed [60, 60] AE FPS range instead of
-  // variable [15, 60], holding 60 fps even in dim indoor light by bumping ISO instead of shutter.
-  state.fpsConstraint = "min55";
+  if (starting) return starting;
+  starting = (async () => {
+    if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { exact: "environment" }, width: { ideal: width }, height: { ideal: height } },
+    });
+    // If the tab went into the background while getUserMedia was pending, release immediately.
+    if (document.hidden && !pairing && !pairedWire) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error("tab hidden");
+    }
+    state.stream = stream;
+    state.track = stream.getVideoTracks()[0];
+    state.track.addEventListener("ended", () => { syncSweepBtn(); });
+    video.srcObject = stream;
+    await video.play();
+    const info = caps();
+    log(`camera started ${info.settings.width}x${info.settings.height} @ ${info.settings.frameRate ?? "?"}fps (exp=${((info.settings.exposureTime ?? 0) / 10).toFixed(1)}ms, iso=${info.settings.iso})`);
+    fitStage();
+    syncSweepBtn();
+    status("ready");
+    lastDebugText = JSON.stringify({
+      stage: "start", res: `${info.settings.width}x${info.settings.height}`,
+      setFps: info.settings.frameRate,
+      expMs: +((info.settings.exposureTime ?? 0) / 10).toFixed(1), iso: info.settings.iso,
+    });
+    remoteLog({ kind: "caps", ...info });
+    return info;
+  })();
   try {
-    state.stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { ...baseVideo, frameRate: { min: 55, ideal: 60 } },
-    });
-  } catch {
-    state.fpsConstraint = "ideal60";
-    state.stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { ...baseVideo, frameRate: { ideal: 60 } },
-    });
+    return await starting;
+  } finally {
+    starting = null;
   }
-  state.track = state.stream.getVideoTracks()[0];
-  state.track.addEventListener("ended", () => { syncSweepBtn(); });
-  video.srcObject = state.stream;
-  await video.play();
-  const fps = await measureFps(6);
-  state.startFps = fps;
-  const info = caps();
-  log(`camera started ${info.settings.width}x${info.settings.height} @ ${fps.fps}fps (${state.fpsConstraint}, dt med=${fps.med} min=${fps.min} max=${fps.max}ms, set=${info.settings.frameRate}, exp=${((info.settings.exposureTime ?? 0) / 10).toFixed(1)}ms, iso=${info.settings.iso})`);
-  fitStage();
-  syncSweepBtn();
-  status(`ready · ${Math.round(fps.fps)}fps`);
-  lastDebugText = JSON.stringify({
-    stage: "start", res: `${info.settings.width}x${info.settings.height}`, fpsConstraint: state.fpsConstraint,
-    startFps: fps, capFps: info.capabilities.frameRate, setFps: info.settings.frameRate,
-    expMs: +((info.settings.exposureTime ?? 0) / 10).toFixed(1), iso: info.settings.iso,
-  });
-  remoteLog({ kind: "caps", ...info, startFps: fps, fpsConstraint: state.fpsConstraint });
-  return info;
 }
 
 function stopCamera() {
@@ -261,14 +248,13 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   raw ??= devServer && !onResult;
   sink ??= raw ? serverSink(id) : null;
   view3d.hide();
-  const fast60 = !raw && settle === 0 && skip === 0;
-  const tail = !raw && settle === 0;
-  const maxTail = fast60 ? 28 : (tail ? 14 : 0);
+  const fast = !raw && settle === 0 && skip === 0;
+  const maxTail = (!raw && settle === 0) ? 14 : 0;
   const s0 = state.track.getSettings();
   let vW = video.videoWidth || s0.width, vH = video.videoHeight || s0.height;
-  // Live CPU highlight does a ~18 ms GPU->CPU readback; skip it during 60 fps fast sweeps
-  // (and when paired) so the main thread never stalls the 16.7 ms frame budget.
-  const highlight = (!fast60 && (raw || !onPoints) && document.getElementById("hl")) ? makeHighlighter(document.getElementById("hl")) : null;
+  // Live CPU highlight does a GPU->CPU readback; skip it during fast sweeps (and when paired)
+  // so the main thread never stalls the frame cadence.
+  const highlight = (!fast && (raw || !onPoints) && document.getElementById("hl")) ? makeHighlighter(document.getElementById("hl")) : null;
   sweeping = true;
   syncSweepBtn();
   let imuRec = null, local = null, metaObj = null;
@@ -278,151 +264,82 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     const uploads = [];
     const t0 = performance.now();
     imuRec = raw ? recordImu(t0) : null;
-    // Park at lo. On Android Chrome Camera2, switching exposureMode to "manual" forces
-    // SENSOR_FRAME_DURATION to 33 ms (30 fps), whereas manual focusMode alone stays at 60 fps
-    // and full 1080x1920. Measure live FPS right after setFocus(lo) (so a dark startup frame
-    // doesn't stick us in 30 fps) and skip manual exposure whenever the stream is >= 45 fps.
+    local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
+    // Park at lo and lock exposure + white balance (capping shutter to <= 30 ms in dim light
+    // so the sensor stays locked at a rock-solid 30 fps with zero mid-sweep AE/FPS shifts).
     await setFocus(lo);
-    let locked = null, lockedFps = null, expMode = "locked";
-    if (fast60) {
-      local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: true, width: vW, height: vH });
-      await sleep(280);
-      lockedFps = await measureFps(5);
-      if (lock && lockedFps.fps < 45) {
-        locked = await lockAuto({ maxExpMs: 15 });
-        expMode = "locked30";
-      } else {
-        locked = state.track.getSettings();
-        expMode = lockedFps.fps >= 45 ? "autoFor60" : "unlocked";
-      }
-    } else {
-      local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
-      locked = lock ? await lockAuto() : null;
-      await sleep(500);
-    }
-    const reqAtU = (u) => (spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u);
-    const reqAt = (idx) => reqAtU(Math.min(idx, n - 1) / Math.max(1, n - 1));
-    let focusCmds = null;
+    const locked = lock ? await lockAuto({ maxExpMs: fast ? 30 : 0 }) : null;
+    await sleep(450);
+    const reqAt = (idx) => {
+      const u = Math.min(idx, n - 1) / Math.max(1, n - 1);
+      return spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u;
+    };
     const tSweep0 = performance.now();
-    if (fast60) {
-      // Decoupled continuous sweep: grab every camera frame at native FPS (up to 60 fps) using
-      // zero-copy VideoFrame while pacing applyConstraints(focusDistance) at ~30 Hz (32 ms/step)
-      // so Camera2 never stalls mid-sweep while the VCM lens glides smoothly through focus.
-      const frameMs = Math.min(40, Math.max(15, lockedFps?.med || 33.3));
-      // Target ~50 sweep frames (+ ~18 tail = ~68 total) at 60 fps (~0.85 s sweep + 0.3 s tail),
-      // keeping total frame count & Mali finishMs right in the 1.1 s sweet spot.
-      const sweepFrames = frameMs < 22 ? Math.min(n, 50) : n;
-      const sweepMs = Math.max(650, sweepFrames * frameMs);
-      const maxFrames = n + maxTail + 12;
-      focusCmds = [{ t_req_ms: tSweep0 - t0, focus_requested: lo, t_apply_ms: 0 }];
-      let focusDone = false, tLastReq = Infinity;
-      const driveFocus = (async () => {
-        while (true) {
-          const ta = performance.now();
-          const u = Math.min(1, (ta - tSweep0) / sweepMs);
-          const req = reqAtU(u);
-          await setFocus(req);
-          const tb = performance.now();
-          focusCmds.push({ t_req_ms: ta - t0, focus_requested: req, t_apply_ms: tb - ta });
-          if (u >= 1) { tLastReq = ta; break; }
-          const dt = tb - ta;
-          if (dt < 32) await sleep(32 - dt);
-        }
-        focusDone = true;
-      })();
-      let useVf = typeof VideoFrame === "function";
-      for (let i = 0; i < maxFrames; i++) {
-        const meta = await nextFrame();
-        const now = performance.now();
-        const isTail = focusDone;
-        if (isTail && now - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
-        const tGrab = now - t0;
-        let frameObj = null;
-        if (useVf) {
-          try {
-            const vf = new VideoFrame(video);
-            if (vf.displayWidth === vW && vf.displayHeight === vH) frameObj = vf;
-            else { vf.close(); useVf = false; }
-          } catch { useVf = false; }
-        }
-        if (!frameObj) frameObj = await createImageBitmap(video);
-        const st = state.track.getSettings();
-        const lastCmd = focusCmds[focusCmds.length - 1];
-        const f = {
-          file: `${String(i).padStart(3, "0")}.jpg`,
-          focus_requested: lastCmd.focus_requested,
-          focus_reported: st.focusDistance,
-          t_req_ms: lastCmd.t_req_ms,
-          t_grab_ms: tGrab,
-          orientation: i === 0 ? orientation.snapshot() : undefined,
-          t_ms: performance.now() - t0,
-          media_time: meta?.mediaTime,
-          frame_ts: meta?.captureTime ?? meta?.presentationTime,
-          expected_display_ts: meta?.expectedDisplayTime,
-        };
-        frames.push(f);
-        local.frame(i, frameObj, f);
-        const prog = focusDone ? n : Math.min(n, Math.round(((now - tSweep0) / sweepMs) * n));
-        onProgress?.(prog, n);
-        status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round((prog / n) * 100))}%`);
+    const startFocus = (idx) => {
+      const req = reqAt(idx), ta = performance.now();
+      const p = setFocus(req).then(() => ({ req, ta, tb: performance.now() }));
+      return { req, ta, p };
+    };
+    let tLastReq = 0;
+    let pendingFocus = startFocus(0);
+    for (let i = 0; i < n + maxTail; i++) {
+      const isTail = i >= n;
+      if (isTail && performance.now() - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
+      // In fast continuous mode, arm requestVideoFrameCallback BEFORE awaiting pendingFocus.p so
+      // an occasional >33 ms applyConstraints spike never misses the next 30 fps frame boundary.
+      const fastFrameP = fast ? nextFrame().then((meta) => ({ meta, tGrab: performance.now() - t0 })) : null;
+      let req, ta, tb;
+      if (!isTail) {
+        ({ req, ta, tb } = await pendingFocus.p);
+        if (i === n - 1) tLastReq = ta;
+      } else {
+        req = hi; ta = tb = performance.now();
       }
-      await driveFocus;
-    } else {
-      const startFocus = (idx) => {
-        const req = reqAt(idx), ta = performance.now();
-        const p = setFocus(req).then(() => ({ req, ta, tb: performance.now() }));
-        return { req, ta, p };
-      };
-      let tLastReq = 0;
-      let pendingFocus = startFocus(0);
-      for (let i = 0; i < n + maxTail; i++) {
-        const isTail = i >= n;
-        if (isTail && performance.now() - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
-        let req, ta, tb;
-        if (!isTail) {
-          ({ req, ta, tb } = await pendingFocus.p);
-          if (i === n - 1) tLastReq = ta;
-        } else {
-          req = hi; ta = tb = performance.now();
-        }
+      let meta, tGrab;
+      if (fastFrameP) {
+        ({ meta, tGrab } = await fastFrameP);
+      } else {
         if (!isTail && settle > 0) await sleep(settle);
-        let meta;
         for (let k = 0; k <= (isTail ? 0 : skip); k++) meta = await nextFrame();
-        // Record arrival time immediately (before createImageBitmap / highlight / JPEG encode)
-        // so per-frame CPU jitter never leaks into lens-lag relabelling.
-        const tGrab = performance.now() - t0;
-        let blob = null, bitmap;
-        if (raw) {
-          blob = await grab(canvas, quality);
-          highlight?.frame(canvas);
-          bitmap = await createImageBitmap(canvas);
-        } else {
-          bitmap = await createImageBitmap(video);
-        }
-        // Kick off the next focus step now so applyConstraints (~12 ms) overlaps highlight & worker post.
-        if (i + 1 < n) pendingFocus = startFocus(i + 1);
-        if (!raw && (i % 6) === 0) highlight?.frame(bitmap);
-        const st = state.track.getSettings();
-        const f = {
-          file: `${String(i).padStart(3, "0")}.jpg`,
-          focus_requested: req,
-          focus_reported: st.focusDistance,
-          t_req_ms: ta - t0,
-          t_grab_ms: tGrab,
-          orientation: i === 0 ? orientation.snapshot() : undefined,
-          t_apply_ms: tb - ta,
-          t_ms: performance.now() - t0,
-          media_time: meta?.mediaTime,
-          frame_ts: meta?.captureTime ?? meta?.presentationTime,
-          expected_display_ts: meta?.expectedDisplayTime,
-        };
-        frames.push(f);
-        if (raw && sink) uploads.push(sink.frame(i, blob, f));
-        local.frame(i, bitmap, f);
-        onProgress?.(Math.min(i + 1, n), n);
-        status(isTail ? `finishing…` : `sweeping ${i + 1}/${n}`);
-        log(`frame ${i + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
+        // Record arrival time immediately (before frame grab / JPEG encode) so per-frame CPU
+        // jitter never leaks into lens-lag relabelling.
+        tGrab = performance.now() - t0;
       }
+      let blob = null, frameObj = null;
+      if (raw) {
+        blob = await grab(canvas, quality);
+        highlight?.frame(canvas);
+        frameObj = await createImageBitmap(canvas);
+      } else {
+        // createImageBitmap detaches from the camera SurfaceTexture immediately (unlike
+        // new VideoFrame(video), which pins Camera2's 4-slot BufferQueue while Mali wakes up
+        // and stalls frame i=4 by 100-132 ms). The worker still uses importExternalTexture.
+        frameObj = await createImageBitmap(video);
+      }
+      // Kick off the next focus step immediately so applyConstraints (~9-12 ms) overlaps the
+      // 33 ms camera frame interval and worker GPU push.
+      if (i + 1 < n) pendingFocus = startFocus(i + 1);
+      if (!raw && highlight && (i % 6) === 0) highlight.frame(frameObj);
+      const st = state.track.getSettings();
+      const f = {
+        file: `${String(i).padStart(3, "0")}.jpg`,
+        focus_requested: req,
+        focus_reported: st.focusDistance,
+        t_req_ms: ta - t0,
+        t_grab_ms: tGrab,
+        orientation: i === 0 ? orientation.snapshot() : undefined,
+        t_apply_ms: tb - ta,
+        t_ms: performance.now() - t0,
+        media_time: meta?.mediaTime,
+        frame_ts: meta?.captureTime ?? meta?.presentationTime,
+        expected_display_ts: meta?.expectedDisplayTime,
+      };
+      frames.push(f);
+      if (raw && sink) uploads.push(sink.frame(i, blob, f));
+      local.frame(i, frameObj, f);
+      onProgress?.(Math.min(i + 1, n), n);
+      status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round(((i + 1) / n) * 100))}%`);
+      if (!fast) log(`frame ${i + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
     }
     const sweepWallMs = performance.now() - tSweep0;
     const imu = imuRec ? imuRec.stop() : null;
@@ -435,33 +352,26 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       if (a.t_grab_ms != null && b.t_grab_ms != null) dtGrab.push(b.t_grab_ms - a.t_grab_ms);
     }
     const dm = statsMs(dtMedia), dg = statsMs(dtGrab);
-    const bigGaps = dtMedia.filter((v) => v > 25).sort((a, b) => b - a).slice(0, 6).map((v) => +v.toFixed(1));
-    const applySt = statsMs((focusCmds ?? frames).map((x) => x.t_apply_ms).filter((v) => v > 0));
+    const drops = dtMedia.filter((v) => v > 42).length;
+    const applySt = statsMs(frames.map((x) => x.t_apply_ms).filter((v) => v > 0));
     const perf = {
-      fpsConstraint: state.fpsConstraint,
-      startFps: state.startFps?.fps ?? 0,
-      lockedFps: lockedFps?.fps ?? 0,
-      expMode,
       sweepFps: dm.med > 0 ? +(1000 / dm.med).toFixed(1) : 0,
-      dtMedia: dm, dtGrab: dg, bigGaps,
+      dtMedia: dm, dtGrab: dg, drops,
       frames: frames.length,
-      cmds: focusCmds ? focusCmds.length - 1 : frames.length,
       applyMs: applySt,
       sweepMs: Math.round(sweepWallMs),
       expMs: `${((locked?._origExp ?? 0) / 10).toFixed(1)}->${((locked?.exposureTime ?? 0) / 10).toFixed(1)}`,
       iso: `${locked?._origIso ?? 0}->${locked?.iso ?? 0}`,
-      setFps: state.track.getSettings().frameRate,
     };
     metaObj = {
-      id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, raw, fast60 },
+      id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, raw, fast },
       t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames,
-      ...(focusCmds ? { focus_cmds: focusCmds } : {}),
       perf,
       orientation: frames[0]?.orientation ?? orientation.snapshot(),
       ...(imu ? { imu } : {}),
     };
     if (raw && sink) await sink.meta(metaObj);
-    log(`sweep ${perf.sweepFps}fps (dt=${dm.med}/${dm.min}/${dm.max}ms) n=${perf.frames} cmds=${perf.cmds}(apply=${applySt.med}ms) exp=${perf.expMs}ms iso=${perf.iso} sweep=${perf.sweepMs}ms`);
+    log(`sweep ${perf.sweepFps}fps (dt=${dm.med}/${dm.min}/${dm.max}ms, drops=${drops}) n=${perf.frames} apply=${applySt.med}ms exp=${perf.expMs}ms iso=${perf.iso} sweep=${perf.sweepMs}ms`);
   } finally {
     imuRec?.stop();
     highlight?.done();
@@ -826,15 +736,25 @@ if (pairing) {
   startPaired(pairing).catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
 } else if (replayId) {
   replay(replayId).catch((e) => log("replay failed", String(e)));
-} else {
+} else if (!document.hidden) {
   start().catch((e) => { syncSweepBtn(); status("tap to start camera"); log("auto-start:", String(e)); });
 }
+// Release the camera when backgrounded so other tabs/apps aren't blocked from opening Camera 0,
+// and reopen cleanly when returning to the live camera view.
+document.addEventListener("visibilitychange", () => {
+  if (pairing || pairedWire || replayId) return;
+  if (document.hidden) {
+    if (!sweeping && !computing && cameraLive()) stopCamera();
+  } else if (!view3d.visible && !cameraLive()) {
+    start().catch((e) => { syncSweepBtn(); status("tap to start camera"); log("resume:", String(e)); });
+  }
+});
 // The same fast continuous sweep the viewer asks for (lens lag is corrected afterwards).
 // When paired over WebRTC, tapping Sweep on the phone also streams live points + result to desktop.
 sweepBtn.onclick = () => {
   if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
-  const params = { n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0 };
+  const params = { n: 48, lo: 0.12, hi: 1.6, settle: 0, skip: 0, raw: false };
   if (pairedWire?.open) {
     const wire = pairedWire;
     const raw = pairedWantRaw;
