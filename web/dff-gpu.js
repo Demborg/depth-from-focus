@@ -22,7 +22,7 @@
 // covers the same part of the scene at any resolution.
 // aggR 8 (16 px at full res): with a larger radius the guided filter spreads each depth jump at an
 // object's outline into a ramp, which shows as sheets of points along the view rays.
-export const DEFAULTS = { win: 6, halvings: 0, peakR: 6, aggR: 8, aggEps: 2e-3, norm: 1, sharp: 1 };
+export const DEFAULTS = { win: 6, halvings: 0, peakR: 6, aggR: 8, aggEps: 2e-3, norm: 1 };
 
 const SEG = 32; // outputs per thread in the sliding-window vertical box filters
 
@@ -37,6 +37,33 @@ fn fieldCurve(d: f32, x: u32, y: u32, w: u32, h: u32) -> f32 {
   let ry = (f32(y) + 0.5 - f32(h) * 0.5) / half;
   let r2 = rx * rx + ry * ry;
   return d * (1.0 + 0.50 * r2 * exp(-2.5 * r2));
+}`;
+
+// Contiguous half-maximum main-lobe centroid in diopter space: walking left/right from k while
+// V > thresh makes weights vanish smoothly at lobe edges, eliminating k -> k+1 focal-step contour
+// cracks while staying immune to secondary occlusion peaks and adapting automatically to wide DOF.
+const FWHM_CENTROID = /* wgsl */ `
+fn fwhmCentroid(x: u32, y: u32, k: u32, n: u32, best: f32, vmin: f32) -> f32 {
+  let thresh = vmin + 0.50 * (best - vmin);
+  let dd0 = 0.5 * abs(labels[min(k + 1u, n - 1u)] - labels[select(0u, k - 1u, k > 0u)]);
+  var sw = max(best - thresh, 0.0) * dd0;
+  var sd = sw * labels[k];
+  for (var o = 1u; o <= k; o++) {
+    let j = k - o;
+    let v = max(V(x, y, j), 0.0);
+    if (v <= thresh) { break; }
+    let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, n - 1u);
+    let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
+    sw += w; sd += w * labels[j];
+  }
+  for (var j = k + 1u; j < n; j++) {
+    let v = max(V(x, y, j), 0.0);
+    if (v <= thresh) { break; }
+    let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, n - 1u);
+    let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
+    sw += w; sd += w * labels[j];
+  }
+  return select(labels[k], sd / sw, sw > 0.0);
 }`;
 
 // ------------------------------------------------------------------------------------ shaders
@@ -60,19 +87,6 @@ const SRC_DECL = (ext) => (ext ? "var src: texture_external;" : "var src: textur
 const SRC_LOAD = (ext, p) => (ext ? `textureLoad(src, ${p})` : `textureLoad(src, ${p}, 0)`);
 const SRC_SAMPLE = (ext, uv) => (ext ? `textureSampleBaseClampToEdge(src, samp, ${uv})` : `textureSampleLevel(src, samp, ${uv}, 0.0)`);
 
-// Colour of measure pixel (x, y) in frame round(t), at its aligned position in the half-res copy
-// (only used when sharp = 0).
-const COLOUR_AT = /* wgsl */ `
-fn colourAt(x: u32, y: u32, t: f32) -> u32 {
-  let k = min(u32(max(round(t), 0.0)), u.n - 1u); let tr = xform[k]; let s = tr.x;
-  let sx = f32(u.cw) / f32(u.w);
-  let cx = (f32(u.cw) - 1.0) * 0.5; let cy = (f32(u.ch) - 1.0) * 0.5;
-  let X = (f32(x) + 0.5) * sx - 0.5; let Y = (f32(y) + 0.5) * sx - 0.5;
-  let ix = clamp(i32(round(cx + (X - cx) * s + tr.y * 2.0)), 0, i32(u.cw) - 1);
-  let iy = clamp(i32(round(cy + (Y - cy) * s + tr.z * 2.0)), 0, i32(u.ch) - 1);
-  return pack4x8unorm(textureLoad(col, vec2i(ix, iy), k, 0));
-}`;
-
 // Build the per-source-type shaders (ext = true for texture_external, false for texture_2d<f32>).
 function srcShaders(ext) {
   const srcT = ext ? "tex-ext" : "tex";
@@ -80,14 +94,13 @@ function srcShaders(ext) {
   return {
     // Full-res (B = 1): shared-memory tiled Modified Laplacian + fused 4x4 quarter-res downsample.
     ["measureQ1" + sfx]: {
-      layout: [srcT, "rw", "rw", "rw", "uni"],
+      layout: [srcT, "rw", "rw", "uni"],
       code: /* wgsl */ `
 @group(0) @binding(0) ${SRC_DECL(ext)}
 @group(0) @binding(1) var<storage, read_write> m0: array<f32>;
-@group(0) @binding(2) var<storage, read_write> a0: array<f32>;
-@group(0) @binding(3) var<storage, read_write> q: array<f32>;
-struct U { w: u32, h: u32, qw: u32, qh: u32, writeA0: u32 }
-@group(0) @binding(4) var<uniform> u: U;
+@group(0) @binding(2) var<storage, read_write> q: array<f32>;
+struct U { w: u32, h: u32, qw: u32, qh: u32 }
+@group(0) @binding(3) var<uniform> u: U;
 ${LUMA}
 var<workgroup> tile: array<f32, 324>;
 @compute @workgroup_size(16, 16) fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -106,11 +119,9 @@ var<workgroup> tile: array<f32, 324>;
     if (gx > 0u && gy > 0u && gx < u.w - 1u && gy < u.h - 1u) {
       ml = abs(2.0 * c - tile[idx - 1u] - tile[idx + 1u]) + abs(2.0 * c - tile[idx - 18u] - tile[idx + 18u]);
     }
-    let p = gy * u.w + gx;
     // Weber-contrast normalisation stops bright highlights from overpowering dark silhouettes
     // across SML windows and reduces sensitivity to exposure/bellows brightness drift.
-    m0[p] = ml / (c + 0.35);
-    if (u.writeA0 != 0u) { a0[p] = c; }
+    m0[gy * u.w + gx] = ml / (c + 0.35);
   }
   if ((lid.x & 3u) == 0u && (lid.y & 3u) == 0u) {
     let qx = wg.x * 4u + (lid.x >> 2u); let qy = wg.y * 4u + (lid.y >> 2u);
@@ -125,13 +136,12 @@ var<workgroup> tile: array<f32, 324>;
     },
     // Downsampled measure (halvings >= 1, B >= 2): Modified Laplacian averaged over BxB blocks.
     ["measure" + sfx]: {
-      layout: [srcT, "rw", "rw", "uni"],
+      layout: [srcT, "rw", "uni"],
       code: /* wgsl */ `
 @group(0) @binding(0) ${SRC_DECL(ext)}
 @group(0) @binding(1) var<storage, read_write> m0: array<f32>;
-@group(0) @binding(2) var<storage, read_write> a0: array<f32>;
 struct U { w: u32, h: u32, W: u32, H: u32, B: u32 }
-@group(0) @binding(3) var<uniform> u: U;
+@group(0) @binding(2) var<uniform> u: U;
 ${LUMA}
 fn L(x: i32, y: i32) -> f32 { return luma(${SRC_LOAD(ext, "vec2i(x, y)")}); }
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -147,9 +157,8 @@ fn L(x: i32, y: i32) -> f32 { return luma(${SRC_LOAD(ext, "vec2i(x, y)")}); }
       }
     }
   }
-  let p = id.y * u.w + id.x; let inv = 1.0 / f32(u.B * u.B);
-  let a = asum * inv;
-  m0[p] = (ms * inv) / (a + 0.35); a0[p] = a;
+  let inv = 1.0 / f32(u.B * u.B);
+  m0[id.y * u.w + id.x] = (ms * inv) / (asum * inv + 0.35);
 }`,
     },
     // Quarter-res luma (4x4 blocks) for breathing alignment when halvings >= 1.
@@ -166,21 +175,6 @@ ${LUMA}
   var s = 0.0;
   for (var j = 0; j < 4; j++) { for (var i = 0; i < 4; i++) { s += luma(${SRC_LOAD(ext, "vec2i(i32(id.x) * 4 + i, i32(id.y) * 4 + j)")}); } }
   q[id.y * u.w + id.x] = s * 0.0625;
-}`,
-    },
-    // Half-res colour copy (2x2 blocks), only run when sharp = 0.
-    ["colour" + sfx]: {
-      layout: [srcT, "st-rgba8"],
-      code: /* wgsl */ `
-@group(0) @binding(0) ${SRC_DECL(ext)}
-@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
-@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
-  let d = textureDimensions(dst);
-  if (id.x >= d.x || id.y >= d.y) { return; }
-  let x = i32(id.x) * 2; let y = i32(id.y) * 2;
-  let c = ${SRC_LOAD(ext, "vec2i(x, y)")} + ${SRC_LOAD(ext, "vec2i(x + 1, y)")}
-        + ${SRC_LOAD(ext, "vec2i(x, y + 1)")} + ${SRC_LOAD(ext, "vec2i(x + 1, y + 1)")};
-  textureStore(dst, vec2i(id.xy), c * 0.25);
 }`,
     },
     // All-in-focus image, per frame: each pixel keeps the colour (full-res, hardware-filtered
@@ -365,7 +359,7 @@ struct U { k: u32, last: u32 }
 @group(0) @binding(0) var<storage, read> m0: array<f32>;
 @group(0) @binding(1) var<storage, read> xform: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> tmp: array<f32>;
-struct U { w: u32, h: u32, r: i32, k: u32, qscale: f32, sharp: u32 }
+struct U { w: u32, h: u32, r: i32, k: u32, qscale: f32 }
 @group(0) @binding(3) var<uniform> u: U;
 ${bil("ms", "m0")}
 var<workgroup> row: array<f32, 256>;
@@ -389,27 +383,21 @@ var<workgroup> row: array<f32, 256>;
 }`,
   },
   // Vertical sliding-window box sum -> focus volume layer k; running per-pixel stats and bestk.
-  // stats = (sum, min, max, guide value at the max). Skips a0 reads when sharp = 1.
+  // stats = (sum, min, max, all-in-focus guide luma updated by sharpest).
   storeV: {
-    layout: ["ro", "ro", "ro", "st-r32f", "rw", "rw", "uni"],
+    layout: ["ro", "st-r32f", "rw", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var<storage, read> tmp: array<f32>;
-@group(0) @binding(1) var<storage, read> a0: array<f32>;
-@group(0) @binding(2) var<storage, read> xform: array<vec4f>;
-@group(0) @binding(3) var vol: texture_storage_2d<r32float, write>;
-@group(0) @binding(4) var<storage, read_write> stats: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> bestk: array<u32>;
-struct U { w: u32, h: u32, r: i32, k: u32, qscale: f32, sharp: u32 }
-@group(0) @binding(6) var<uniform> u: U;
-${bil("ga", "a0")}
+@group(0) @binding(1) var vol: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var<storage, read_write> stats: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> bestk: array<u32>;
+struct U { w: u32, h: u32, r: i32, k: u32, qscale: f32 }
+@group(0) @binding(4) var<uniform> u: U;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   let segs = (u.h + ${SEG - 1}u) / ${SEG}u;
   if (id.x >= segs * u.w) { return; }
   let x = id.x % u.w; let y0 = (id.x / u.w) * ${SEG}u; let y1 = min(y0 + ${SEG}u, u.h);
   let H = i32(u.h); let r = u.r; let inv = 1.0 / f32(2 * r + 1);
-  let tr = xform[u.k]; let s = tr.x; let tx = tr.y * u.qscale; let ty = tr.z * u.qscale;
-  let cx = (f32(u.w) - 1.0) * 0.5; let cy = (f32(u.h) - 1.0) * 0.5;
-  let gx = cx + (f32(x) - cx) * s + tx;
   var acc = 0.0;
   for (var d = -r; d <= r; d++) { acc += tmp[u32(clamp(i32(y0) + d, 0, H - 1)) * u.w + x]; }
   for (var y = y0; y < y1; y++) {
@@ -417,81 +405,49 @@ ${bil("ga", "a0")}
     textureStore(vol, vec2i(i32(x), i32(y)), vec4f(v, 0.0, 0.0, 0.0));
     let p = y * u.w + x;
     if (u.k == 0u) {
-      let g = select(ga(gx, cy + (f32(y) - cy) * s + ty), 0.0, u.sharp != 0u);
-      stats[p] = vec4f(v, v, v, g);
+      stats[p] = vec4f(v, v, v, 0.0);
       bestk[p] = 0u;
     } else {
       var st = stats[p];
       st.x += v; st.y = min(st.y, v);
-      if (v > st.z) {
-        st.z = v;
-        if (u.sharp == 0u) { st.w = ga(gx, cy + (f32(y) - cy) * s + ty); }
-        bestk[p] = u.k;
-      }
+      if (v > st.z) { st.z = v; bestk[p] = u.k; }
       stats[p] = st;
     }
     acc += tmp[u32(min(i32(y) + r + 1, H - 1)) * u.w + x] - tmp[u32(max(i32(y) - r, 0)) * u.w + x];
   }
 }`,
   },
-  // Early points: a pixel is decided once its peak is >= r frames behind the sweep, its sharpness
-  // has dropped below drop x peak, and its curve is peaked enough (peak / mean >= minConf).
-  // Uses diopter-space trapezoidal quadrature and full-res aif colour when sharp = 1.
+  // Early points: a pixel is decided once its peak is >= r frames behind the sweep, not pinned to
+  // the near stop, its sharpness has dropped below drop x peak, and its curve is peaked enough.
   decide: {
-    layout: ["tex-uf-a", "ro", "ro", "rw", "ro", "ro", "tex-a", "ro", "rw", "uni"],
+    layout: ["tex-uf-a", "ro", "ro", "rw", "ro", "ro", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var vol: texture_2d_array<f32>;
 @group(0) @binding(1) var<storage, read> stats: array<vec4f>;
 @group(0) @binding(2) var<storage, read> bestk: array<u32>;
 @group(0) @binding(3) var<storage, read_write> decided: array<u32>;
 @group(0) @binding(4) var<storage, read> labels: array<f32>;
-@group(0) @binding(5) var<storage, read> xform: array<vec4f>;
-@group(0) @binding(6) var col: texture_2d_array<f32>;
-@group(0) @binding(7) var<storage, read> aif: array<vec2f>;
+@group(0) @binding(5) var<storage, read> aif: array<vec2f>;
 struct Out { count: atomic<u32>, pad0: u32, pad1: u32, pad2: u32, data: array<vec4u> }
-@group(0) @binding(8) var<storage, read_write> out: Out;
-struct U { w: u32, h: u32, n: u32, r: u32, drop: f32, minConf: f32, cw: u32, ch: u32, sharp: u32 }
-@group(0) @binding(9) var<uniform> u: U;
+@group(0) @binding(6) var<storage, read_write> out: Out;
+struct U { w: u32, h: u32, n: u32, r: u32, drop: f32, minConf: f32 }
+@group(0) @binding(7) var<uniform> u: U;
 fn V(x: u32, y: u32, k: u32) -> f32 { return textureLoad(vol, vec2u(x, y), k, 0).x; }
-${COLOUR_AT}
 ${FIELD_CURVATURE}
+${FWHM_CENTROID}
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= u.w || id.y >= u.h) { return; }
   let p = id.y * u.w + id.x;
   if (decided[p] != 0u) { return; }
   let k = bestk[p]; let st = stats[p];
-  if (k + u.r > u.n - 1u || V(id.x, id.y, u.n - 1u) > u.drop * st.z) { return; }
+  if (k == 0u || abs(labels[k] - labels[0u]) < 1e-4 || k + u.r > u.n - 1u || V(id.x, id.y, u.n - 1u) > u.drop * st.z) { return; }
   let conf = st.z / max(st.x / f32(u.n), 1e-9);
   if (conf < u.minConf) { return; }
-  // Contiguous half-maximum main-lobe centroid: weights vanish smoothly to 0 at lobe edges so
-  // depth is C^0-continuous across k -> k+1 focal-step boundaries (no terraced cracks).
-  let thresh = st.y + 0.50 * (st.z - st.y);
-  let dd0 = 0.5 * abs(labels[min(k + 1u, u.n - 1u)] - labels[select(0u, k - 1u, k > 0u)]);
-  var sw = max(st.z - thresh, 0.0) * dd0;
-  var sd = sw * labels[k];
-  var sk = sw * f32(k);
-  for (var o = 1u; o <= k; o++) {
-    let j = k - o;
-    let v = V(id.x, id.y, j);
-    if (v <= thresh) { break; }
-    let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
-    let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
-    sw += w; sd += w * labels[j]; sk += w * f32(j);
-  }
-  for (var j = k + 1u; j < u.n; j++) {
-    let v = V(id.x, id.y, j);
-    if (v <= thresh) { break; }
-    let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
-    let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
-    sw += w; sd += w * labels[j]; sk += w * f32(j);
-  }
-  let d = fieldCurve(select(labels[k], sd / sw, sw > 0.0), id.x, id.y, u.w, u.h);
-  let t = select(f32(k), sk / sw, sw > 0.0);
+  let d = fieldCurve(fwhmCentroid(id.x, id.y, k, u.n, st.z, st.y), id.x, id.y, u.w, u.h);
   decided[p] = 1u;
   let z = 1.0 / max(d, 1e-6);
-  let c = select(colourAt(id.x, id.y, t), bitcast<u32>(aif[p].y), u.sharp != 0u);
   let i = atomicAdd(&out.count, 1u);
-  out.data[i] = vec4u(p, bitcast<u32>(z), c, bitcast<u32>(conf));
+  out.data[i] = vec4u(p, bitcast<u32>(z), bitcast<u32>(aif[p].y), bitcast<u32>(conf));
 }`,
   },
   // Per-pixel curve normalisation + light guide denoising (box of radius smR = 2 at full res,
@@ -574,7 +530,7 @@ struct U { w: u32, h: u32, r: i32, eps: f32 }
   let inv = 1.0 / f32(2 * u.r + 1);
   for (var y = y0; y < y1; y++) {
     let m = acc * inv;
-    gst[y * u.w + x] = vec2f(m.x, m.y - m.x * m.x);
+    gst[y * u.w + x] = vec2f(m.x, max(m.y - m.x * m.x, 0.0));
     acc += tmp[u32(min(i32(y) + u.r + 1, H - 1)) * u.w + x] - tmp[u32(max(i32(y) - u.r, 0)) * u.w + x];
   }
 }`,
@@ -714,25 +670,23 @@ struct U { w: u32, h: u32, r: i32, cnt: u32 }
   }
 }`,
   },
-  // Peak per pixel over the (aggregated) volume: argmax, then a diopter-space trapezoidal
-  // quadrature centroid over +-R frames (eliminates bias from non-uniform diopter spacing and
-  // lag-clamped frames at sweep start), or a 3-point log-Gaussian fit for R = 0.
+  // Peak per pixel over the (aggregated) volume: argmax, then contiguous half-maximum main-lobe
+  // centroid in diopter space (eliminates focal-step contour cracks and non-uniform spacing bias),
+  // or a 3-point log-Gaussian fit for R = 0.
   peak: {
-    layout: ["tex-uf-a", "ro", "ro", "ro", "tex-a", "rw", "rw", "rw", "uni"],
+    layout: ["tex-uf-a", "ro", "ro", "ro", "rw", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var vol: texture_2d_array<f32>;
 @group(0) @binding(1) var<storage, read> nrm: array<vec4f>;
 @group(0) @binding(2) var<storage, read> labels: array<f32>;
 @group(0) @binding(3) var<storage, read> xform: array<vec4f>;
-@group(0) @binding(4) var col: texture_2d_array<f32>;
-@group(0) @binding(5) var<storage, read_write> dio: array<f32>;
-@group(0) @binding(6) var<storage, read_write> conf: array<f32>;
-@group(0) @binding(7) var<storage, read_write> rgb: array<u32>;
-struct U { w: u32, h: u32, n: u32, r: u32, cw: u32, ch: u32, sharp: u32, qscale: f32, rim: f32 }
-@group(0) @binding(8) var<uniform> u: U;
+@group(0) @binding(4) var<storage, read_write> dio: array<f32>;
+@group(0) @binding(5) var<storage, read_write> conf: array<f32>;
+struct U { w: u32, h: u32, n: u32, r: u32, qscale: f32, rim: f32 }
+@group(0) @binding(6) var<uniform> u: U;
 fn V(x: u32, y: u32, k: u32) -> f32 { return textureLoad(vol, vec2u(x, y), k, 0).x; }
-${COLOUR_AT}
 ${FIELD_CURVATURE}
+${FWHM_CENTROID}
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= u.w || id.y >= u.h) { return; }
   let p = id.y * u.w + id.x;
@@ -742,7 +696,7 @@ ${FIELD_CURVATURE}
   var oob = false;
   var best = -3.4e38; var vmin = 3.4e38; var k = 0u;
   for (var j = 0u; j < u.n; j++) {
-    let v = V(id.x, id.y, j);
+    let v = max(V(id.x, id.y, j), 0.0);
     if (v > best) { best = v; k = j; }
     vmin = min(vmin, v);
     let tr = xform[j];
@@ -751,53 +705,33 @@ ${FIELD_CURVATURE}
     if (wx < u.rim || wx > maxX || wy < u.rim || wy > maxY) { oob = true; }
   }
   var d = labels[k];
-  var t = f32(k);
   if (u.r == 0u) {
+    var t = f32(k);
     if (k > 0u && k < u.n - 1u) {
-      let l = log(V(id.x, id.y, k - 1u) + 1e-6); let c = log(best + 1e-6); let r = log(V(id.x, id.y, k + 1u) + 1e-6);
+      let l = log(max(V(id.x, id.y, k - 1u), 0.0) + 1e-6);
+      let c = log(max(best, 0.0) + 1e-6);
+      let r = log(max(V(id.x, id.y, k + 1u), 0.0) + 1e-6);
       let den = l - 2.0 * c + r;
       if (den < 0.0) { t += clamp(0.5 * (l - r) / den, -0.5, 0.5); }
     }
     let i0 = min(u32(max(t, 0.0)), u.n - 1u); let i1 = min(i0 + 1u, u.n - 1u); let f = t - f32(i0);
     d = labels[i0] * (1.0 - f) + labels[i1] * f;
   } else {
-    // Contiguous half-maximum main-lobe centroid: walking left/right from k while V > thresh
-    // makes weights vanish smoothly at lobe edges, eliminating k -> k+1 focal-step contour cracks
-    // while staying immune to secondary occlusion peaks and adapting automatically to wide DOF.
-    let thresh = vmin + 0.50 * (best - vmin);
-    let dd0 = 0.5 * abs(labels[min(k + 1u, u.n - 1u)] - labels[select(0u, k - 1u, k > 0u)]);
-    var sw = max(best - thresh, 0.0) * dd0;
-    var sd = sw * labels[k];
-    var sk = sw * f32(k);
-    for (var o = 1u; o <= k; o++) {
-      let j = k - o;
-      let v = V(id.x, id.y, j);
-      if (v <= thresh) { break; }
-      let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
-      let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
-      sw += w; sd += w * labels[j]; sk += w * f32(j);
-    }
-    for (var j = k + 1u; j < u.n; j++) {
-      let v = V(id.x, id.y, j);
-      if (v <= thresh) { break; }
-      let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, u.n - 1u);
-      let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
-      sw += w; sd += w * labels[j]; sk += w * f32(j);
-    }
-    if (sw > 0.0) { d = sd / sw; t = sk / sw; }
+    d = fwhmCentroid(id.x, id.y, k, u.n, best, vmin);
   }
   // Reject peaks pinned to the sweep's near/far stop (including lag-parked start frames where
   // labels[k] == labels[0]) so out-of-range objects never flatten onto a card at the wrong depth.
-  // Use 0.98 at the far stop (vs 0.90 near) since wide far-end DOF makes genuine peaks near hi
-  // drop slowly before frame n - 1.
+  // Use 0.98 at the far stop (vs 0.90 near) since wide far-end DOF makes genuine far peaks drop slowly.
   let d0 = labels[0u]; let dN = labels[u.n - 1u];
-  let v0 = V(id.x, id.y, 0u); let vN = V(id.x, id.y, u.n - 1u);
+  let v0 = max(V(id.x, id.y, 0u), 0.0); let vN = max(V(id.x, id.y, u.n - 1u), 0.0);
+  let nearFirst = d0 > dN;
+  let th0 = select(0.98, 0.90, nearFirst);
+  let thN = select(0.90, 0.98, nearFirst);
   let atStop = k == 0u || k == u.n - 1u
             || abs(labels[k] - d0) < 1e-4 || abs(labels[k] - dN) < 1e-4
-            || (best > 0.0 && (v0 >= 0.90 * best || vN >= 0.98 * best));
+            || best <= 0.0 || v0 >= th0 * best || vN >= thN * best;
   dio[p] = fieldCurve(d, id.x, id.y, u.w, u.h);
   conf[p] = select(nrm[p].w, 0.0, oob || atStop);
-  if (u.sharp == 0u) { rgb[p] = colourAt(id.x, id.y, t); }
 }`,
   },
   // Single-pass isotropic 2D colour-guided weighted median filter (13-tap radius-2 diamond at full
@@ -848,19 +782,18 @@ var<workgroup> shC: array<vec3f, 400>;
   dst[gy * u.w + gx] = out;
 }`,
   },
-  // Pack 4-byte RGBA words into tightly packed 3-byte RGB stream on GPU (25% smaller readback,
-  // zero JS RGBA->RGB loop).
+  // Pack 4-byte RGBA words from aif into a tightly packed 3-byte RGB stream on GPU (25% smaller
+  // readback, zero JS RGBA->RGB loop).
   packRGB3: {
-    layout: ["ro", "ro", "rw", "uni"],
+    layout: ["ro", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var<storage, read> aif: array<vec2f>;
-@group(0) @binding(1) var<storage, read> rgbIn: array<u32>;
-@group(0) @binding(2) var<storage, read_write> rgb3: array<u32>;
-struct U { nWords: u32, N: u32, sharp: u32 }
-@group(0) @binding(3) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> rgb3: array<u32>;
+struct U { nWords: u32, N: u32 }
+@group(0) @binding(2) var<uniform> u: U;
 fn getByte(bi: u32) -> u32 {
   let p = bi / 3u; if (p >= u.N) { return 0u; }
-  let pk = select(rgbIn[p], bitcast<u32>(aif[p].y), u.sharp != 0u);
+  let pk = bitcast<u32>(aif[p].y);
   return (pk >> ((bi - p * 3u) * 8u)) & 255u;
 }
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -877,10 +810,8 @@ const LAYOUT = {
   "tex-ext": { externalTexture: {} },
   samp: { sampler: { type: "filtering" } },
   "tex-uf": { texture: { sampleType: "unfilterable-float" } },
-  "tex-a": { texture: { sampleType: "float", viewDimension: "2d-array" } },
   "tex-uf-a": { texture: { sampleType: "unfilterable-float", viewDimension: "2d-array" } },
   "st-r32f": { storageTexture: { access: "write-only", format: "r32float" } },
-  "st-rgba8": { storageTexture: { access: "write-only", format: "rgba8unorm" } },
   ro: { buffer: { type: "read-only-storage" } },
   rw: { buffer: { type: "storage" } },
   uni: { buffer: { type: "uniform" } },
@@ -909,9 +840,7 @@ export async function createDff() {
     };
   }
   const linearSampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-  const dummyCol = device.createTexture({ size: [1, 1, 1], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING });
-  const dummyColView = dummyCol.createView({ dimension: "2d-array" });
-  const shared = { linearSampler, dummyColView, stage: null, stageSize: 0, stageBusy: false };
+  const shared = { linearSampler, stage: null, stageSize: 0, stageBusy: false };
   return { device, info: adapter.info, begin: (opts) => new Session(device, pipes, shared, { ...DEFAULTS, ...opts }) };
 }
 
@@ -962,19 +891,18 @@ class Session {
     return out;
   }
 
-  alloc(W, H) {
+  async alloc(W, H) {
     const o = this.o, B = 1 << o.halvings;
     const w = Math.floor(W / B), h = Math.floor(H / B), qw = Math.floor(W / 4), qh = Math.floor(H / 4);
     const N = w * h, scale = 2 ** (1 - o.halvings);
-    const needA0 = !o.sharp || B > 1;
-    Object.assign(this, { W, H, B, w, h, qw, qh, N, cw: Math.floor(W / 2), ch: Math.floor(H / 2), qscale: 4 / B, needA0 });
+    Object.assign(this, { W, H, B, w, h, qw, qh, N, qscale: 4 / B });
+    this.device.pushErrorScope("out-of-memory");
     this.m0 = this.buf(N * 4);
-    this.a0 = this.buf(needA0 ? N * 4 : 16);
     this.tmp1 = this.buf(N * 4);
     this.q = this.buf(qw * qh * 4); this.qt = this.buf(qw * qh * 4);
     this.st = [this.buf(qw * qh * 4), this.buf(qw * qh * 4)];
     this.stats = this.buf(N * 16); this.bestk = this.buf(N * 4); this.decided = this.buf(N * 4);
-    this.aif = this.buf(o.sharp ? N * 8 : 16);
+    this.aif = this.buf(N * 8);
     this.rel = this.buf(16); this.gnAcc = this.buf(64);
     this.xfCap = 1024;
     this.xform = this.buf(this.xfCap * 16);
@@ -984,7 +912,7 @@ class Session {
     this.winR = r;
     this.agg = Math.round(o.aggR * scale);
     this.u = {
-      measureQ1: this.uni("uuuuu", [w, h, qw, qh, needA0 ? 1 : 0]),
+      measureQ1: this.uni("uuuu", [w, h, qw, qh]),
       measure: this.uni("uuuuu", [w, h, W, H, B]),
       quarter: this.uni("uu", [qw, qh]),
       blurX: this.uni("uuii", [qw, qh, 1, 0]), blurY: this.uni("uuii", [qw, qh, 0, 1]),
@@ -992,7 +920,7 @@ class Session {
       gnAccum: this.uni("uuuuuu", [qw, qh, Math.floor(qw * m), Math.floor(qw * (1 - m)), Math.floor(qh * m), Math.floor(qh * (1 - m))]),
       gn0: this.uni("uu", [0, 0]),
       gn1: this.uni("uu", [0, 1]),
-      frame: this.uni("uuiufu", [w, h, r, 0, this.qscale, o.sharp ? 1 : 0]),
+      frame: this.uni("uuiuf", [w, h, r, 0, this.qscale]),
       sharpest: this.uni("uuuuuuf", [w, h, W, H, 0, B, this.qscale]),
       box: this.uni("uuif", [w, h, this.agg, o.aggEps]),
     };
@@ -1009,7 +937,9 @@ class Session {
       gn1: this.bg("gnStep", [this.gnAcc, this.rel, this.xform, this.u.gn1]),
       rescaleH: this.bg("rescaleH", [this.m0, this.xform, this.tmp1, this.u.frame]),
     };
-    this.grow(Math.max(4, o.frames || 40));
+    const oom = await this.device.popErrorScope();
+    if (oom) { this.free(); throw new Error(`WebGPU out of memory: ${oom.message}`); }
+    await this.grow(Math.max(4, o.frames || 40));
   }
 
   ensureSrc2d() {
@@ -1023,23 +953,24 @@ class Session {
     return this.srcView;
   }
 
-  /** Room for at least n frames in the focus volume (and colour array if sharp = 0). */
-  grow(n) {
+  /** Room for at least n frames in the focus volume. */
+  async grow(n) {
     if (n <= this.cap) return;
     // Round capacity up to a multiple of 4 so 4-slice guided-filter batches always bind 4 distinct layers.
     const cap = Math.ceil(Math.max(n, Math.ceil(this.cap * 1.5)) / 4) * 4;
     const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
+    this.device.pushErrorScope("out-of-memory");
     const vol = this.device.createTexture({ size: [this.w, this.h, cap], format: "r32float", usage });
-    const col = this.o.sharp ? null : this.device.createTexture({ size: [this.cw, this.ch, cap], format: "rgba8unorm", usage });
+    const oom = await this.device.popErrorScope();
+    if (oom) { vol.destroy(); this.free(); throw new Error(`WebGPU out of memory (${this.w}x${this.h}x${cap}): ${oom.message}`); }
     if (this.cap) {
       const enc = this.device.createCommandEncoder();
       enc.copyTextureToTexture({ texture: this.vol }, { texture: vol }, [this.w, this.h, this.n]);
-      if (col) enc.copyTextureToTexture({ texture: this.col }, { texture: col }, [this.cw, this.ch, this.n]);
       this.device.queue.submit([enc.finish()]);
-      this.vol.destroy(); this.col?.destroy();
+      this.vol.destroy();
     }
     const volLayers = Array.from({ length: cap }, (_, k) => vol.createView({ dimension: "2d", baseArrayLayer: k, arrayLayerCount: 1 }));
-    Object.assign(this, { vol, col, cap, volLayers });
+    Object.assign(this, { vol, cap, volLayers });
     if (cap > this.xfCap) {
       const newCap = cap;
       const xform = this.buf(newCap * 16), labels = this.buf(newCap * 4);
@@ -1057,10 +988,10 @@ class Session {
   async push(image) {
     const t0 = performance.now();
     const W = image.width ?? image.displayWidth, H = image.height ?? image.displayHeight;
-    if (!this.m0) this.alloc(W, H);
-    else if (this.n === 0 && (this.W !== W || this.H !== H)) { this.free(); this.alloc(W, H); }
+    if (!this.m0) await this.alloc(W, H);
+    else if (this.n === 0 && (this.W !== W || this.H !== H)) { this.free(); await this.alloc(W, H); }
     const k = this.n, d = this.device;
-    this.grow(k + 1);
+    await this.grow(k + 1);
 
     // Zero-copy external texture import via VideoFrame avoids copyExternalImageToTexture stall;
     // falls back transparently to a 2D texture upload if VideoFrame is unavailable.
@@ -1086,8 +1017,8 @@ class Session {
 
     this.uni("uu", [k, 0], this.u.gn0);
     this.uni("uu", [k, 1], this.u.gn1);
-    this.uni("uuiufu", [this.w, this.h, this.winR, k, this.qscale, this.o.sharp ? 1 : 0], this.u.frame);
-    if (this.o.sharp) this.uni("uuuuuuf", [this.w, this.h, this.W, this.H, k, this.B, this.qscale], this.u.sharpest);
+    this.uni("uuiuf", [this.w, this.h, this.winR, k, this.qscale], this.u.frame);
+    this.uni("uuuuuuf", [this.w, this.h, this.W, this.H, k, this.B, this.qscale], this.u.sharpest);
 
     const g16 = (v) => Math.ceil(v / 16);
     const gV = Math.ceil((Math.ceil(this.h / SEG) * this.w) / 64);
@@ -1096,15 +1027,11 @@ class Session {
 
     if (this.B === 1) {
       const mName = "measureQ1" + sfx;
-      this.dispatch(pass, mName, this.bg(mName, [srcRes, this.m0, this.a0, this.q, this.u.measureQ1]), g16(this.w), g16(this.h));
+      this.dispatch(pass, mName, this.bg(mName, [srcRes, this.m0, this.q, this.u.measureQ1]), g16(this.w), g16(this.h));
     } else {
       const mName = "measure" + sfx, qName = "quarter" + sfx;
-      this.dispatch(pass, mName, this.bg(mName, [srcRes, this.m0, this.a0, this.u.measure]), g16(this.w), g16(this.h));
+      this.dispatch(pass, mName, this.bg(mName, [srcRes, this.m0, this.u.measure]), g16(this.w), g16(this.h));
       this.dispatch(pass, qName, this.bg(qName, [srcRes, this.q, this.u.quarter]), g16(this.qw), g16(this.qh));
-    }
-    if (!this.o.sharp) {
-      const cName = "colour" + sfx;
-      this.dispatch(pass, cName, this.bg(cName, [srcRes, this.col.createView({ dimension: "2d", baseArrayLayer: k, arrayLayerCount: 1 })]), g16(this.cw), g16(this.ch));
     }
     this.dispatch(pass, "blur13", this.g.blurX, g16(this.qw), g16(this.qh));
     this.dispatch(pass, "blur13", this.g.blurY, g16(this.qw), g16(this.qh));
@@ -1121,11 +1048,9 @@ class Session {
       this.dispatch(pass, "gnStep", this.g.gn1, 1);
     }
     this.dispatch(pass, "rescaleH", this.g.rescaleH, Math.ceil(this.w / 128), this.h);
-    this.dispatch(pass, "storeV", this.bg("storeV", [this.tmp1, this.a0, this.xform, this.volLayers[k], this.stats, this.bestk, this.u.frame]), gV);
-    if (this.o.sharp) {
-      const sName = "sharpest" + sfx;
-      this.dispatch(pass, sName, this.bg(sName, [srcRes, this.shared.linearSampler, this.m0, this.xform, this.volLayers[k], this.stats, this.aif, this.u.sharpest]), g16(this.w), g16(this.h));
-    }
+    this.dispatch(pass, "storeV", this.bg("storeV", [this.tmp1, this.volLayers[k], this.stats, this.bestk, this.u.frame]), gV);
+    const sName = "sharpest" + sfx;
+    this.dispatch(pass, sName, this.bg(sName, [srcRes, this.shared.linearSampler, this.m0, this.xform, this.volLayers[k], this.stats, this.aif, this.u.sharpest]), g16(this.w), g16(this.h));
     pass.end();
     d.queue.submit([enc.finish()]);
     vf?.close();
@@ -1142,14 +1067,13 @@ class Session {
     const d = this.device;
     this.out ??= this.buf(16 + this.N * 16);
     d.queue.writeBuffer(this.labels, 0, new Float32Array(labels));
-    const u = this.uni("uuuuffuuu", [this.w, this.h, this.n, r, drop, minConf, this.cw, this.ch, this.o.sharp ? 1 : 0]);
-    const colView = this.col ? this.col.createView({ dimension: "2d-array" }) : this.shared.dummyColView;
+    const u = this.uni("uuuuff", [this.w, this.h, this.n, r, drop, minConf]);
     const enc = d.createCommandEncoder();
     enc.clearBuffer(this.out, 0, 16);
     const pass = enc.beginComputePass();
     this.dispatch(
       pass, "decide",
-      this.bg("decide", [this.vol.createView({ dimension: "2d-array" }), this.stats, this.bestk, this.decided, this.labels, this.xform, colView, this.aif, this.out, u]),
+      this.bg("decide", [this.vol.createView({ dimension: "2d-array" }), this.stats, this.bestk, this.decided, this.labels, this.aif, this.out, u]),
       Math.ceil(this.w / 16), Math.ceil(this.h / 16)
     );
     pass.end();
@@ -1172,9 +1096,11 @@ class Session {
    *  memory. diopter and conf are per measure pixel; colours are RGB bytes. */
   async finish(diopters) {
     const t0 = performance.now(), d = this.device, n = this.n, { w, h, N } = this;
-    let tempStage = null;
+    let tempStage = null, scopeOpen = false;
     const sh = this.shared;
     try {
+      d.pushErrorScope("out-of-memory");
+      scopeOpen = true;
       d.queue.writeBuffer(this.labels, 0, new Float32Array(diopters));
       // Release early-points output buffer (33 MB at 1080p) before guided-filter scratch allocation,
       // and reuse bestk/decided (no longer needed in finish) as dio/conf outputs.
@@ -1186,8 +1112,7 @@ class Session {
       const g16 = (v) => Math.ceil(v / 16);
       const gH = Math.ceil((Math.ceil(w / SEG) * h) / 64), gV = Math.ceil((Math.ceil(h / SEG) * w) / 64);
       const volArr = this.vol.createView({ dimension: "2d-array" });
-      const colArr = this.col ? this.col.createView({ dimension: "2d-array" }) : sh.dummyColView;
-      const smR = this.agg > 0 && this.o.sharp ? Math.max(1, 2 >> this.o.halvings) : 0;
+      const smR = this.agg > 0 ? Math.max(1, 2 >> this.o.halvings) : 0;
 
       this.dispatch(pass, "normSmooth", this.bg("normSmooth", [this.stats, nrm, this.uni("uuuuu", [w, h, n, this.o.norm ? 1 : 0, smR])]), g16(w), g16(h));
 
@@ -1213,13 +1138,12 @@ class Session {
         }
       }
 
-      // Peak writes into dio, conf (and into tmp1 for packed RGB when sharp = 0).
       const rim = Math.max(2, this.winR);
-      const uPeak = this.uni("uuuuuuuff", [w, h, n, this.o.peakR, this.cw, this.ch, this.o.sharp ? 1 : 0, this.qscale, rim]);
-      this.dispatch(pass, "peak", this.bg("peak", [volArr, nrm, this.labels, this.xform, colArr, dio, conf, this.tmp1, uPeak]), g16(w), g16(h));
+      const uPeak = this.uni("uuuuff", [w, h, n, this.o.peakR, this.qscale, rim]);
+      this.dispatch(pass, "peak", this.bg("peak", [volArr, nrm, this.labels, this.xform, dio, conf, uPeak]), g16(w), g16(h));
 
       // Single-pass isotropic 2D colour-guided weighted median refinement into tmp1.
-      const useWmf = this.agg > 0 && this.o.sharp;
+      const useWmf = this.agg > 0;
       if (useWmf) {
         const wmfR = Math.max(1, 2 >> this.o.halvings);
         const sigC = 0.080;
@@ -1229,8 +1153,8 @@ class Session {
 
       // Pack 3-byte RGB stream into m0 (free during finish, N*4 >= ceil(N*3/4)*4).
       const rgbWords = Math.ceil((N * 3) / 4);
-      const uPack = this.uni("uuu", [rgbWords, N, this.o.sharp ? 1 : 0]);
-      this.dispatch(pass, "packRGB3", this.bg("packRGB3", [this.aif, this.tmp1, this.m0, uPack]), Math.ceil(rgbWords / 256));
+      const uPack = this.uni("uu", [rgbWords, N]);
+      this.dispatch(pass, "packRGB3", this.bg("packRGB3", [this.aif, this.m0, uPack]), Math.ceil(rgbWords / 256));
       pass.end();
 
       // Single staging readback for diopter, conf, packed RGB, and alignment scales.
@@ -1253,6 +1177,9 @@ class Session {
       enc.copyBufferToBuffer(this.m0, 0, stage, oRgb, rgbWords * 4);
       enc.copyBufferToBuffer(this.xform, 0, stage, oXf, n * 16);
       d.queue.submit([enc.finish()]);
+      const oom = await d.popErrorScope();
+      scopeOpen = false;
+      if (oom) throw new Error(`WebGPU out of memory in finish: ${oom.message}`);
 
       await stage.mapAsync(GPUMapMode.READ);
       const map = stage.getMappedRange();
@@ -1271,6 +1198,7 @@ class Session {
         pushMs: this.pushMs, finishMs: performance.now() - t0,
       };
     } finally {
+      if (scopeOpen) d.popErrorScope().catch(() => {});
       if (tempStage) tempStage.destroy();
       else if (sh.stageBusy) { try { sh.stage?.unmap(); } catch {} sh.stageBusy = false; }
       this.free();
@@ -1280,8 +1208,8 @@ class Session {
   free() {
     for (const b of this.res) b.destroy();
     this.res = [];
-    this.src?.destroy(); this.src = null;
-    this.vol?.destroy(); this.vol = null;
-    this.col?.destroy(); this.col = null;
+    this.src?.destroy(); this.src = null; this.srcView = null;
+    this.vol?.destroy(); this.vol = null; this.volLayers = [];
+    this.g = null; this.u = null; this.m0 = null; this.out = null; this.cap = 0;
   }
 }

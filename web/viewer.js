@@ -7,9 +7,17 @@ import { RemoteLink } from "./net/link.js";
 import { pairString, parsePairString } from "./net/signal.js";
 import { unpackPoints, unpackResult, unpackAifJpeg } from "./net/pack.js";
 import { laggedDiopters } from "./lag.js";
-import { focalPx, cloudMask, makeLevelTransform } from "./cloud.js";
+import { focalPx, makeLevelTransform, urlOpts, captureOrientation, buildCloudBuffers, frustumPositions, formatDist } from "./cloud.js";
 
 const $ = (id) => document.getElementById(id);
+
+function disposeObj(obj) {
+  if (!obj) return;
+  scene.remove(obj);
+  obj.geometry?.dispose();
+  if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+  else obj.material?.dispose();
+}
 
 const ui = {
   log(...a) { const s = a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "); $("log").textContent = (s + "\n" + $("log").textContent).slice(0, 4000); console.log("[viewer]", s); },
@@ -48,31 +56,24 @@ renderer.setAnimationLoop(() => { controls.update(); measure.frame(); renderer.r
 // Depth runs in a module worker (web/dff-worker.js): frames are decoded off the main thread and
 // processed as they arrive, so the page stays responsive and little work is left after the sweep.
 const worker = new Worker(new URL("./dff-worker.js", import.meta.url), { type: "module" });
-let capture = null; // { meta, result, colors }
+let capture = null; // { meta, result, colours }
 let pending = null; // capture in progress (frames arriving over the wire)
 let phoneOrientation = null; // from the phone's hello; frame 0 of each sweep carries a fresh one
-let onWorker = () => {};
+let onWorker = () => {}, ingestSeq = 0;
 worker.onmessage = ({ data }) => onWorker(data);
 worker.onerror = (e) => ui.log("worker error:", e.message);
 
-// URL overrides for comparisons, e.g. ?halvings=1 for half resolution, ?agg=0&norm=0 without aggregation.
-function urlOpts() {
-  const q = new URLSearchParams(location.search), opts = {};
-  for (const k of ["win", "halvings", "peak", "agg", "eps", "norm", "sharp"])
-    if (q.has(k)) opts[{ peak: "peakR", agg: "aggR", eps: "aggEps" }[k] ?? k] = +q.get(k);
-  return opts;
-}
-
 function newIngest({ lag = true, orientation = null, frames = 40 } = {}) {
-  let chain = Promise.resolve(), pushed = 0, workMs = 0, lastPush = 0, tFinish = 0;
+  let chain = Promise.resolve(), tFinish = 0;
+  const mySeq = ++ingestSeq;
   worker.postMessage({ type: "begin", opts: { frames, ...urlOpts() }, lag });
   startLive(orientation);
-  const progress = new Promise((res) => {
+  const progress = new Promise((res, rej) => {
     onWorker = (m) => {
       if (m.type === "points") addLivePoints(m);
-      if (m.type === "pushed") { pushed = m.n; workMs += m.ms; lastPush = performance.now(); $("s-wasm").textContent = `frame ${m.n} · ${(live?.count ?? 0).toLocaleString()} points so far`; }
-      if (m.type === "result") res(m);
-      if (m.type === "error") { ui.log("worker:", m.message); ui.status(`Depth failed: ${m.message}`, "bad"); }
+      if (m.type === "pushed") $("s-wasm").textContent = `frame ${m.n} · ${(live?.count ?? 0).toLocaleString()} points so far`;
+      if (m.type === "result" && m.seq === mySeq) res(m);
+      if (m.type === "error") { ui.log("worker:", m.message); ui.status(`Depth failed: ${m.message}`, "bad"); rej(new Error(m.message)); }
     };
   });
   return {
@@ -97,13 +98,14 @@ function newIngest({ lag = true, orientation = null, frames = 40 } = {}) {
       stopLive();
       // Re-frame on the refined cloud unless the user has taken over the camera: the live framing
       // was based on the first points to arrive (the nearest surfaces), so it is off-centre.
-      capture = { meta, result: m.result, colors: m.colours, framed: framedOnce && userMoved };
-      const r = m.result;
+      capture = { meta, result: m.result, colours: m.colours, framed: framedOnce && userMoved };
+      const r = m.result, ori = captureOrientation(meta);
       $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
       $("s-wasm").textContent = `+${(waited / 1000).toFixed(2)} s${t ? ", lag-corr." : ""}`;
-      $("s-ori").textContent = meta.orientation ? meta.orientation.source.replace("Sensor", "") : "none";
+      $("s-ori").textContent = ori ? ori.source.replace("Sensor", "") : "none";
       ui.log(`${liveCount.toLocaleString()} points streamed during the sweep, then refined`);
       ui.log(`depth ${r.w}x${r.h}: per-frame ${(r.pushMs / 1000).toFixed(1)} s in background, volume ${(r.finishMs / 1000).toFixed(2)} s, waited ${(waited / 1000).toFixed(2)} s after last frame`);
+      syncDepthToggle(r);
       build();
       return { waited, r };
     },
@@ -124,7 +126,7 @@ function startLive(orientation) {
 }
 
 function stopLive() {
-  if (live?.points) { scene.remove(live.points); live.points.geometry.dispose(); }
+  disposeObj(live?.points);
   live = null;
   if (cloud) cloud.visible = true;
 }
@@ -147,7 +149,7 @@ function addLivePoints(m) {
     live.points.frustumCulled = false;
     scene.add(live.points);
     $("empty").hidden = true;
-    if (phoneGizmo) scene.remove(phoneGizmo);
+    disposeObj(phoneGizmo);
     phoneGizmo = frustum(T, live.f, m.w, m.h);
     scene.add(phoneGizmo);
   }
@@ -186,43 +188,37 @@ function addLivePoints(m) {
 
 // ---------------------------------------------------------------- geometry
 const view = { depth: "smooth", conf: 1.6, size: 2, level: true, edge: 0.02, blob: 0.002 };
-const makeTransform = (meta) => makeLevelTransform(view.level ? meta.orientation : null);
+const makeTransform = (meta) => makeLevelTransform(view.level ? captureOrientation(meta) : null);
+
+function syncDepthToggle(r) {
+  const distinct = !!(r?.diopter && r?.diopterSmooth && r.diopter !== r.diopterSmooth);
+  $("depth-toggle").hidden = !distinct;
+  if (!distinct) {
+    view.depth = "smooth";
+    document.querySelectorAll("[data-depth]").forEach((o) => {
+      const on = o.dataset.depth === "smooth";
+      o.setAttribute("aria-pressed", on);
+      o.classList.toggle("outline", !on);
+    });
+  }
+}
 
 function build() {
   if (!capture) return;
   $("empty").hidden = true;
-  const { result: r, colors, meta } = capture;
+  const { result: r, colours, meta } = capture;
   const d = view.depth === "smooth" ? r.diopterSmooth : r.diopter;
-  const f = focalPx(r.w, r.h), cx = r.w / 2, cy = r.h / 2;
   const T = makeTransform(meta);
-  // T is linear (rotation + axis flips), so bake it into a 3x3 matrix for the inner loop.
-  const [c0, c1, c2] = [T(1, 0, 0), T(0, 1, 0), T(0, 0, 1)];
-  const n = r.w * r.h;
-  const { Z, keep } = cloudMask(r, d, view);
-  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), zs = new Float32Array(n);
-  let k = 0;
-  for (let y = 0; y < r.h; y++) {
-    const v = (y + 0.5 - cy) / f;
-    for (let x = 0; x < r.w; x++) {
-      const p = y * r.w + x;
-      if (!keep[p]) continue;
-      const z = Z[p], X = ((x + 0.5 - cx) / f) * z, Y = v * z, o = k * 3;
-      pos[o] = c0[0] * X + c1[0] * Y + c2[0] * z;
-      pos[o + 1] = c0[1] * X + c1[1] * Y + c2[1] * z;
-      pos[o + 2] = c0[2] * X + c1[2] * Y + c2[2] * z;
-      col[o] = colors[p * 3] / 255; col[o + 1] = colors[p * 3 + 1] / 255; col[o + 2] = colors[p * 3 + 2] / 255;
-      zs[k++] = z;
-    }
-  }
-  if (cloud) { scene.remove(cloud); cloud.geometry.dispose(); }
+  const { count: k, f, pos, col, zs } = buildCloudBuffers(r, d, colours, T, view);
+  disposeObj(cloud);
   const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.BufferAttribute(pos.subarray(0, k * 3), 3));
-  g.setAttribute("color", new THREE.BufferAttribute(col.subarray(0, k * 3), 3));
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("color", new THREE.BufferAttribute(col, 3));
   const mat = new THREE.PointsMaterial({ size: view.size, sizeAttenuation: false, vertexColors: true });
   cloud = new THREE.Points(g, mat);
   scene.add(cloud);
   $("s-pts").textContent = k.toLocaleString();
-  // Percentiles from every 16th point: plenty for a range readout, and cheap at 540x960.
+  // Percentiles from every 16th point: plenty for a range readout, and cheap at full res.
   const sample = (get) => { const a = new Float32Array(Math.ceil(k / 16)); for (let i = 0, j = 0; i < k; i += 16) a[j++] = get(i); return a.sort(); };
   const sorted = sample((i) => zs[i]);
   const q = (t) => sorted[Math.floor(t * (sorted.length - 1))] ?? 0;
@@ -231,12 +227,12 @@ function build() {
   // Horizontal grid at the lowest dense level (the table when levelled), and the phone itself.
   const ys = sample((i) => pos[i * 3 + 1]);
   const floor = ys[Math.floor(0.03 * (ys.length - 1))] ?? -0.3;
-  if (grid) scene.remove(grid);
+  disposeObj(grid);
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   grid = new THREE.GridHelper(2, 40, dark ? 0x3a3f2a : 0xb9b3cc, dark ? 0x22252b : 0xdcd9e4);
   grid.position.y = floor;
   scene.add(grid);
-  if (phoneGizmo) scene.remove(phoneGizmo);
+  disposeObj(phoneGizmo);
   phoneGizmo = frustum(T, f, r.w, r.h);
   scene.add(phoneGizmo);
 
@@ -250,13 +246,8 @@ function build() {
 }
 
 function frustum(T, f, w, h) {
-  const s = 0.06, o = T(0, 0, 0);
-  const corners = [[0, 0], [w, 0], [w, h], [0, h]].map(([x, y]) => T(((x - w / 2) / f) * s, ((y - h / 2) / f) * s, s));
-  const pts = [];
-  for (const c of corners) pts.push(...o, ...c);
-  for (let i = 0; i < 4; i++) pts.push(...corners[i], ...corners[(i + 1) % 4]);
   const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+  g.setAttribute("position", new THREE.BufferAttribute(frustumPositions(T, f, w, h, 0.06), 3));
   const accent = matchMedia("(prefers-color-scheme: dark)").matches ? 0xe6e08a : 0x8a6fd1;
   return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: accent }));
 }
@@ -286,10 +277,12 @@ async function replay(id) {
       fetch(`stacks/${id}/aif.jpg`).then((r) => r.blob()),
     ]);
     const [res, aif] = await Promise.all([unpackResult(depthBuf, meta.fast.compressed), unpackAifJpeg(aifBlob)]);
-    capture = { meta, result: res, colors: aif.rgb, framed: false };
+    capture = { meta, result: res, colours: aif.rgb, framed: false };
+    const ori = captureOrientation(meta);
     $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
     $("s-wasm").textContent = `phone +${((meta.fast.finishWallMs ?? meta.fast.finishMs ?? 0) / 1000).toFixed(2)} s`;
-    $("s-ori").textContent = meta.orientation ? meta.orientation.source.replace("Sensor", "") : "none";
+    $("s-ori").textContent = ori ? ori.source.replace("Sensor", "") : "none";
+    syncDepthToggle(res);
     build();
     window.viewer.lastReplay = { r: res };
     ui.status(`Replaying ${id}`, "linked");
@@ -297,7 +290,7 @@ async function replay(id) {
   }
   const blobs = await Promise.all(meta.frames.map((f) => fetch(`stacks/${id}/${f.file}`).then((r) => r.blob())));
   const lag = meta.frames.every((f) => f.t_req_ms != null) && meta.params?.settle === 0;
-  const ingest = newIngest({ lag, orientation: meta.orientation, frames: meta.frames.length });
+  const ingest = newIngest({ lag, orientation: captureOrientation(meta), frames: meta.frames.length });
   // ?realtime feeds frames at their original capture times, like a live sweep.
   const realtime = new URLSearchParams(location.search).has("realtime");
   const t0 = performance.now();
@@ -400,18 +393,28 @@ link.addEventListener("wire", (e) => {
         s.uploads.push(fetch(`/api/meta?stack=${s.id}`, { method: "POST", body: JSON.stringify(fastMeta) }));
         Promise.all(s.uploads).then(() => ui.log(`saved fast capture data/stacks/${s.id}`));
       }
-      const [res, aif] = await Promise.all([unpackResult(await m.file.arrayBuffer(), m.compressed), incomingAif]);
-      incomingAif = null;
-      const liveCount = live?.count ?? 0;
-      stopLive();
-      capture = { meta, result: res, colors: aif.rgb, framed: framedOnce && userMoved };
-      $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
-      $("s-wasm").textContent = `phone +${((m.finishWallMs ?? m.finishMs ?? 0) / 1000).toFixed(2)} s`;
-      $("s-ori").textContent = meta.orientation ? meta.orientation.source.replace("Sensor", "") : "none";
-      ui.log(`${liveCount.toLocaleString()} live preview points, then refined ${res.w}x${res.h} (${(m.file.size / 1024).toFixed(0)} KB depth, ${m.packMs ?? 0} ms pack)`);
-      build();
-      ui.status("Phone linked", "linked");
-      $("b-sweep").disabled = false;
+      try {
+        if (!incomingAif) throw new Error("missing all-in-focus image");
+        const [res, aif] = await Promise.all([unpackResult(await m.file.arrayBuffer(), m.compressed), incomingAif]);
+        const liveCount = live?.count ?? 0;
+        stopLive();
+        capture = { meta, result: res, colours: aif.rgb, framed: framedOnce && userMoved };
+        const ori = captureOrientation(meta);
+        $("s-sweep").textContent = `${meta.frames.length} frames · ${(meta.total_ms / 1000).toFixed(1)} s`;
+        $("s-wasm").textContent = `phone +${((m.finishWallMs ?? m.finishMs ?? 0) / 1000).toFixed(2)} s`;
+        $("s-ori").textContent = ori ? ori.source.replace("Sensor", "") : "none";
+        ui.log(`${liveCount.toLocaleString()} live preview points, then refined ${res.w}x${res.h} (${(m.file.size / 1024).toFixed(0)} KB depth, ${m.packMs ?? 0} ms pack)`);
+        syncDepthToggle(res);
+        build();
+        ui.status("Phone linked", "linked");
+      } catch (err) {
+        stopLive();
+        ui.log("unpack failed:", String(err));
+        ui.status(`Unpack failed: ${err.message}`, "bad");
+      } finally {
+        incomingAif = null;
+        $("b-sweep").disabled = false;
+      }
     }
     if (m.type === "frame") {
       pending ??= newIngest({ lag: true, orientation: phoneOrientation, frames: 60 });
@@ -430,11 +433,17 @@ link.addEventListener("wire", (e) => {
       }
       ui.status("Computing depth…", "linked");
       await new Promise((r) => setTimeout(r, 20));
-      await ingest?.finish(meta);
-      ui.status("Phone linked", "linked");
-      $("b-sweep").disabled = false;
+      try {
+        await ingest?.finish(meta);
+        ui.status("Phone linked", "linked");
+      } catch (err) {
+        stopLive();
+        ui.log("depth failed:", String(err));
+      } finally {
+        $("b-sweep").disabled = false;
+      }
     }
-    if (m.type === "error") { ui.log("phone error:", m.message); $("b-sweep").disabled = false; }
+    if (m.type === "error") { ui.log("phone error:", m.message); stopLive(); $("b-sweep").disabled = false; }
   });
 });
 
@@ -455,7 +464,6 @@ $("b-sweep").addEventListener("click", () => {
   }
   $("b-sweep").disabled = true;
   $("prog").value = 0;
-  capture && (capture.framed = capture.framed); // keep the current view while re-capturing
   ui.status("Sweeping…", "linked");
   link.wire.send({ type: "sweep", params: { n, lo, hi, settle: 0, skip: 0, id, raw } });
 });
@@ -500,12 +508,11 @@ const measure = (() => {
     return best < 0 ? null : new THREE.Vector3(pos[best * 3], pos[best * 3 + 1], pos[best * 3 + 2]);
   }
 
-  const fmt = (m) => (m < 1 ? `${(m * 100).toFixed(1)} cm` : `${m.toFixed(3)} m`);
   function addSeg(a, b) {
     const g = new THREE.BufferGeometry().setFromPoints([a, b]);
     const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: accent(), depthTest: false, transparent: true }));
     line.renderOrder = 10; scene.add(line);
-    const label = document.createElement("div"); label.className = "mlabel"; label.textContent = fmt(a.distanceTo(b));
+    const label = document.createElement("div"); label.className = "mlabel"; label.textContent = formatDist(a.distanceTo(b));
     $("labels").append(label);
     segs.push({ a, b, line, label, dots: [dot(a), dot(b)] });
     list();
@@ -513,14 +520,14 @@ const measure = (() => {
   function list() {
     $("m-list").innerHTML = segs.map(({ a, b }) => {
       const d = b.clone().sub(a), hz = Math.hypot(d.x, d.z);
-      return `<li>${fmt(a.distanceTo(b))} <span>· horiz ${fmt(hz)} · vert ${fmt(Math.abs(d.y))}</span></li>`;
+      return `<li>${formatDist(a.distanceTo(b))} <span>· horiz ${formatDist(hz)} · vert ${formatDist(Math.abs(d.y))}</span></li>`;
     }).join("");
     $("b-mclear").disabled = !segs.length && !first;
   }
-  function clearFirst() { if (firstDot) { scene.remove(firstDot); firstDot.geometry.dispose(); } first = firstDot = null; }
+  function clearFirst() { disposeObj(firstDot); first = firstDot = null; }
   function clear() {
     clearFirst();
-    for (const s of segs) { scene.remove(s.line, ...s.dots); s.line.geometry.dispose(); s.dots.forEach((d) => d.geometry.dispose()); s.label.remove(); }
+    for (const s of segs) { disposeObj(s.line); s.dots.forEach(disposeObj); s.label.remove(); }
     segs.length = 0; list();
   }
   function setOn(v) {

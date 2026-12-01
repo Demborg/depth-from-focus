@@ -1,7 +1,7 @@
 // Copied from github.com/Demborg/stopmotion (js/wire.js).
 const CHUNK_BYTES = 64 * 1024;
 const MAX_BUFFERED_BYTES = 16 * CHUNK_BYTES;
-const BUFFER_LOW_BYTES = 1 << 20;
+const BUFFER_LOW_BYTES = 4 * CHUNK_BYTES;
 
 export class Wire extends EventTarget {
   #channel;

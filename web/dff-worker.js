@@ -38,18 +38,21 @@ onmessage = ({ data: m }) => {
     // Pre-allocate the GPU focus volume during the lens-park settle so frame 1-2 never stutter.
     if (opts.width && opts.height) {
       session = dff.begin(opts);
-      session.alloc(opts.width, opts.height);
+      await session.alloc(opts.width, opts.height);
     }
   });
   if (m.type === "frame") step(async () => {
-    const dff = await getDff();
-    const t = performance.now();
-    session ??= dff.begin(opts);
-    const n = await session.push(m.bitmap);
-    m.bitmap.close();
-    metas[m.i] = m.meta;
-    if (early && m.meta) await streamDecided();
-    postMessage({ type: "pushed", n, ms: performance.now() - t });
+    try {
+      const dff = await getDff();
+      const t = performance.now();
+      session ??= dff.begin(opts);
+      const n = await session.push(m.bitmap);
+      metas[m.i] = m.meta;
+      if (early && m.meta) await streamDecided();
+      postMessage({ type: "pushed", n, ms: performance.now() - t });
+    } finally {
+      m.bitmap.close();
+    }
   });
   if (m.type === "finish") step(async () => {
     await getDff(); // rethrows "WebGPU unavailable" rather than failing on the missing session

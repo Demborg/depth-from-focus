@@ -5,14 +5,13 @@
 // (IMU), switch to a locked 1:1 Top-down map view, or tap/drag handles to measure on the cloud.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { focalPx, cloudMask, makeLevelTransform } from "./cloud.js";
+import { makeLevelTransform, buildCloudBuffers, frustumPositions, formatDist } from "./cloud.js";
 
 // Tilting the phone by an angle orbits the view by GAIN times that angle around the scene centre.
 const GAIN = 1.5;
 const FLY_MS = 280;
 const TOP_MIN_DIST = 0.06;
 const TOP_MAX_DIST = 8.0;
-const fmtDist = (m) => (m < 1 ? `${(m * 100).toFixed(1)} cm` : `${m.toFixed(3)} m`);
 
 export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
   THREE.ColorManagement.enabled = false; // point colours are camera sRGB bytes
@@ -196,9 +195,9 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     if (s) {
       const d = s.b.clone().sub(s.a);
       summary = {
-        total: fmtDist(s.a.distanceTo(s.b)),
-        horiz: fmtDist(Math.hypot(d.x, d.z)),
-        vert: fmtDist(Math.abs(d.y)),
+        total: formatDist(s.a.distanceTo(s.b)),
+        horiz: formatDist(Math.hypot(d.x, d.z)),
+        vert: formatDist(Math.abs(d.y)),
         levelled,
       };
     }
@@ -210,7 +209,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     pos.setXYZ(0, s.a.x, s.a.y, s.a.z);
     pos.setXYZ(1, s.b.x, s.b.y, s.b.z);
     pos.needsUpdate = true;
-    if (s.label) s.label.textContent = fmtDist(s.a.distanceTo(s.b));
+    if (s.label) s.label.textContent = formatDist(s.a.distanceTo(s.b));
   }
 
   function clearFirst() {
@@ -223,6 +222,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     for (const s of segs) {
       scene.remove(s.line);
       s.line.geometry.dispose();
+      s.line.material.dispose();
       s.label?.remove();
       s.handles.forEach((h) => h?.remove());
     }
@@ -299,7 +299,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     if (labelsEl) {
       label = document.createElement("div");
       label.className = "mlabel";
-      label.textContent = fmtDist(a.distanceTo(p));
+      label.textContent = formatDist(a.distanceTo(p));
       labelsEl.append(label);
     }
     const seg = { a, b: p, line, label, handles: [makeHandleEl(), makeHandleEl()] };
@@ -550,22 +550,24 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
   };
 
   function makeFrustum(T, f, w, h) {
-    const s = 0.055, o = T(0, 0, 0);
-    const corners = [[0, 0], [w, 0], [w, h], [0, h]].map(([x, y]) => T(((x - w / 2) / f) * s, ((y - h / 2) / f) * s, s));
-    const pts = [];
-    for (const c of corners) pts.push(...o, ...c);
-    for (let i = 0; i < 4; i++) pts.push(...corners[i], ...corners[(i + 1) % 4]);
     const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+    g.setAttribute("position", new THREE.BufferAttribute(frustumPositions(T, f, w, h, 0.055), 3));
     return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: accentHex() }));
+  }
+
+  function disposeObj(obj) {
+    if (!obj) return;
+    scene.remove(obj);
+    obj.geometry?.dispose();
+    if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+    else obj.material?.dispose();
   }
 
   function build(r, colours, depth, captureOrientation) {
     const d = depth === "smooth" ? r.diopterSmooth : r.diopter;
-    const f = focalPx(r.w, r.h), cx = r.w / 2, cy = r.h / 2, n = r.w * r.h;
     levelled = !!captureOrientation?.quaternion;
     const T = makeLevelTransform(captureOrientation);
-    const [c0, c1, c2] = [T(1, 0, 0), T(0, 1, 0), T(0, 0, 1)];
+    const { count: k, f, basis: [c0, c1, c2], pos, col, zs: allZs, psize } = buildCloudBuffers(r, d, colours, T, undefined, { pointScale: 1.2 });
     const m = new THREE.Matrix4().makeBasis(
       new THREE.Vector3(c0[0], c0[1], c0[2]),
       new THREE.Vector3(-c1[0], -c1[1], -c1[2]),
@@ -574,32 +576,16 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     homeQuat.setFromRotationMatrix(m);
     homeQuatInv.copy(homeQuat).invert();
 
-    const { Z, keep } = cloudMask(r, d);
-    const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), ps = new Float32Array(n), zs = [], ys = [];
-    let k = 0;
-    for (let y = 0; y < r.h; y++) {
-      const v = (y + 0.5 - cy) / f;
-      for (let x = 0; x < r.w; x++) {
-        const p = y * r.w + x;
-        if (!keep[p]) continue;
-        const z = Z[p], X = ((x + 0.5 - cx) / f) * z, Y = v * z, o = k * 3;
-        pos[o] = c0[0] * X + c1[0] * Y + c2[0] * z;
-        pos[o + 1] = c0[1] * X + c1[1] * Y + c2[1] * z;
-        pos[o + 2] = c0[2] * X + c1[2] * Y + c2[2] * z;
-        col[o] = colours[p * 3] / 255; col[o + 1] = colours[p * 3 + 1] / 255; col[o + 2] = colours[p * 3 + 2] / 255;
-        ps[k] = (1.2 * z) / f;
-        if ((k & 15) === 0) { zs.push(z); ys.push(pos[o + 1]); }
-        k++;
-      }
-    }
+    const zs = [], ys = [];
+    for (let i = 0; i < k; i += 16) { zs.push(allZs[i]); ys.push(pos[i * 3 + 1]); }
     if (cloud) { scene.remove(cloud); cloud.geometry.dispose(); }
-    if (grid) { scene.remove(grid); grid = null; }
-    if (gizmo) { scene.remove(gizmo); gizmo.geometry.dispose(); gizmo = null; }
+    disposeObj(grid); grid = null;
+    disposeObj(gizmo); gizmo = null;
 
     const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.BufferAttribute(pos.subarray(0, k * 3), 3));
-    g.setAttribute("color", new THREE.BufferAttribute(col.subarray(0, k * 3), 3));
-    g.setAttribute("psize", new THREE.BufferAttribute(ps.subarray(0, k), 1));
+    g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    g.setAttribute("psize", new THREE.BufferAttribute(psize, 1));
     img = { w: r.w, h: r.h, f };
     canvas.hidden = false;
     resize();

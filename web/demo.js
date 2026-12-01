@@ -18,7 +18,7 @@
 import * as THREE from "three";
 import { createDff } from "./dff-gpu.js";
 import { laggedDiopters } from "./lag.js";
-import { focalPx, cloudMask } from "./cloud.js";
+import { focalPx, cloudMask, urlOpts } from "./cloud.js";
 
 const q = new URLSearchParams(location.search);
 const num = (k, d) => (q.has(k) ? +q.get(k) : d);
@@ -50,10 +50,7 @@ async function main() {
 
   // Depth, exactly as the phone computes it.
   status("computing depth…");
-  const opts = {};
-  for (const k of ["win", "halvings", "peak", "agg", "eps", "norm", "sharp"])
-    if (q.has(k)) opts[{ peak: "peakR", agg: "aggR", eps: "aggEps" }[k] ?? k] = +q.get(k);
-  const session = (await createDff()).begin(opts);
+  const session = (await createDff()).begin(urlOpts());
   for (const f of meta.frames) { const b = await bitmap(f.file); await session.push(b); b.close(); }
   const lag = meta.params.settle === 0 && meta.frames.every((f) => f.t_req_ms != null);
   const labels = lag ? laggedDiopters(meta.frames) : meta.frames.map((f) => 1 / f.focus_requested);

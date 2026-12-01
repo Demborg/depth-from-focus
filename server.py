@@ -22,6 +22,10 @@ DATA = ROOT / "data"
 SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
+def is_safe(name):
+    return bool(SAFE.match(name)) and name not in (".", "..")
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(WEB), **kw)
@@ -39,7 +43,7 @@ class Handler(SimpleHTTPRequestHandler):
         p = urlparse(path).path
         if p.startswith("/stacks/"):
             parts = [x for x in p.split("/")[2:] if x]
-            if all(SAFE.match(x) for x in parts):
+            if all(is_safe(x) for x in parts):
                 return str(DATA / "stacks" / Path(*parts)) if parts else str(DATA / "stacks")
         return super().translate_path(path)
 
@@ -64,14 +68,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self._reply()
         if u.path == "/api/render":
             name = q.get("name", "")
-            if not SAFE.match(name):
+            if not is_safe(name):
                 return self._reply(400, {"error": "bad name"})
             d = DATA / "render" / name
             d.mkdir(parents=True, exist_ok=True)
             (d / f"{int(q['i']):05d}.jpg").write_bytes(body)
             return self._reply()
         stack = q.get("stack", "")
-        if not SAFE.match(stack):
+        if not is_safe(stack):
             return self._reply(400, {"error": "bad stack id"})
         d = DATA / "stacks" / stack
         d.mkdir(parents=True, exist_ok=True)
@@ -85,7 +89,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._reply()
         if u.path == "/api/blob":
             name = q.get("name", "")
-            if not SAFE.match(name):
+            if not is_safe(name):
                 return self._reply(400, {"error": "bad name"})
             (d / name).write_bytes(body)
             return self._reply()

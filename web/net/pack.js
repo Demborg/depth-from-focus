@@ -1,6 +1,6 @@
 // Compact binary codecs for streaming phone-computed depth over WebRTC:
 //   - live early points during the sweep (px u32 + z u16 at 0.1 mm + rgb u8x3)
-//   - final depth volume (diopterSmooth u16 + diopter u16 + conf u8, deflated)
+//   - final depth volume (diopter u16 + conf u8, or 2-plane refined+raw when distinct, deflated)
 //   - single all-in-focus colour JPEG (~350 KB vs ~24 MB for 60 sweep JPEGs)
 
 const Z_SCALE = 10000;   // 0.1 mm resolution up to 6.55 m
@@ -50,10 +50,14 @@ export function unpackPoints(buf) {
   return { w, h, px, z, rgb };
 }
 
-/** Pack final refined + raw diopter maps and confidence, byte-split + deflated when supported. */
+/** Pack final diopter map(s) and confidence, byte-split + deflated when supported.
+ *  Uses a 1-plane layout (16 + 3*n) when diopter === diopterSmooth (~50% smaller transfer),
+ *  or the 2-plane layout (16 + 5*n) when distinct raw & refined maps are provided. */
 export async function packResult({ w, h, diopter, diopterSmooth, conf }) {
   const n = w * h;
-  const buf = new ArrayBuffer(16 + n * 5);
+  const sm = diopterSmooth ?? diopter;
+  const twoPlane = !!(diopter && diopterSmooth && diopter !== diopterSmooth);
+  const buf = new ArrayBuffer(16 + n * (twoPlane ? 5 : 3));
   const dv = new DataView(buf);
   dv.setUint32(0, w, true);
   dv.setUint32(4, h, true);
@@ -62,18 +66,21 @@ export async function packResult({ w, h, diopter, diopterSmooth, conf }) {
   // Byte-plane split (hi bytes then lo bytes) + zeroing depths below slider floor (conf < 0.9)
   // lets deflate compress smooth depth maps ~2.5x smaller and faster.
   const smHi = new Uint8Array(buf, 16, n), smLo = new Uint8Array(buf, 16 + n, n);
-  const rwHi = new Uint8Array(buf, 16 + n * 2, n), rwLo = new Uint8Array(buf, 16 + n * 3, n);
-  const cf = new Uint8Array(buf, 16 + n * 4, n);
+  const rwHi = twoPlane ? new Uint8Array(buf, 16 + n * 2, n) : null;
+  const rwLo = twoPlane ? new Uint8Array(buf, 16 + n * 3, n) : null;
+  const cf = new Uint8Array(buf, 16 + n * (twoPlane ? 4 : 2), n);
   for (let i = 0; i < n; i++) {
     const c = Math.round(conf[i] * C_SCALE);
     cf[i] = c < 0 ? 0 : c > 255 ? 255 : c;
     if (conf[i] < 0.9) continue;
-    const a = Math.round(diopterSmooth[i] * D_SCALE);
+    const a = Math.round(sm[i] * D_SCALE);
     const ac = a < 0 ? 0 : a > 65535 ? 65535 : a;
     smHi[i] = ac >> 8; smLo[i] = ac & 255;
-    const b = Math.round(diopter[i] * D_SCALE);
-    const bc = b < 0 ? 0 : b > 65535 ? 65535 : b;
-    rwHi[i] = bc >> 8; rwLo[i] = bc & 255;
+    if (twoPlane) {
+      const b = Math.round(diopter[i] * D_SCALE);
+      const bc = b < 0 ? 0 : b > 65535 ? 65535 : b;
+      rwHi[i] = bc >> 8; rwLo[i] = bc & 255;
+    }
   }
   if (typeof CompressionStream === "function") {
     const zipped = await pipeStream(new Uint8Array(buf), CompressionStream, "deflate");
@@ -82,7 +89,7 @@ export async function packResult({ w, h, diopter, diopterSmooth, conf }) {
   return { compressed: false, blob: new Blob([buf], { type: "application/octet-stream" }) };
 }
 
-/** Unpack final depth result back to { w, h, diopter, diopterSmooth, conf }. */
+/** Unpack final depth result (1-plane or legacy/Oracle 2-plane) back to { w, h, diopter, diopterSmooth, conf }. */
 export async function unpackResult(buf, compressed) {
   const bytes = compressed ? await pipeStream(new Uint8Array(buf), DecompressionStream, "deflate") : new Uint8Array(buf);
   const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -90,17 +97,29 @@ export async function unpackResult(buf, compressed) {
   const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
   const dScale = dv.getFloat32(8, true), cScale = dv.getFloat32(12, true);
   const n = w * h;
+  const twoPlane = ab.byteLength >= 16 + n * 5;
   const smHi = new Uint8Array(ab, 16, n), smLo = new Uint8Array(ab, 16 + n, n);
-  const rwHi = new Uint8Array(ab, 16 + n * 2, n), rwLo = new Uint8Array(ab, 16 + n * 3, n);
-  const cf8 = new Uint8Array(ab, 16 + n * 4, n);
-  const diopterSmooth = new Float32Array(n), diopter = new Float32Array(n), conf = new Float32Array(n);
+  const cf8 = new Uint8Array(ab, 16 + n * (twoPlane ? 4 : 2), n);
+  const diopterSmooth = new Float32Array(n), conf = new Float32Array(n);
   const invD = 1 / dScale, invC = 1 / cScale;
+  if (!twoPlane) {
+    for (let i = 0; i < n; i++) {
+      diopterSmooth[i] = ((smHi[i] << 8) | smLo[i]) * invD;
+      conf[i] = cf8[i] * invC;
+    }
+    return { w, h, diopter: diopterSmooth, diopterSmooth, conf };
+  }
+  const rwHi = new Uint8Array(ab, 16 + n * 2, n), rwLo = new Uint8Array(ab, 16 + n * 3, n);
+  const diopter = new Float32Array(n);
+  let same = true;
   for (let i = 0; i < n; i++) {
-    diopterSmooth[i] = ((smHi[i] << 8) | smLo[i]) * invD;
-    diopter[i] = ((rwHi[i] << 8) | rwLo[i]) * invD;
+    const a = (smHi[i] << 8) | smLo[i], b = (rwHi[i] << 8) | rwLo[i];
+    if (a !== b) same = false;
+    diopterSmooth[i] = a * invD;
+    diopter[i] = b * invD;
     conf[i] = cf8[i] * invC;
   }
-  return { w, h, diopter, diopterSmooth, conf };
+  return { w, h, diopter: same ? diopterSmooth : diopter, diopterSmooth, conf };
 }
 
 /** Encode packed RGB Uint8Array (w * h * 3) as one JPEG Blob. */

@@ -4,6 +4,7 @@ import { CameraLink } from "./net/link.js";
 import { pairFromUrl } from "./net/signal.js";
 import { packPoints, packResult, packAifJpeg } from "./net/pack.js";
 import { laggedDiopters, PIXEL9_GRAB_LAG_MS } from "./lag.js";
+import { urlOpts, captureOrientation } from "./cloud.js";
 import { createPhone3D } from "./phone3d.js";
 
 const out = document.getElementById("out");
@@ -91,6 +92,17 @@ async function lockAuto() {
   return state.track.getSettings();
 }
 
+// Restore continuous AF/AE/AWB after a sweep so the viewfinder and subsequent sweeps adapt normally.
+async function unlockAuto() {
+  if (!state.track || state.track.readyState !== "live") return;
+  const c = state.track.getCapabilities();
+  for (const key of ["focusMode", "exposureMode", "whiteBalanceMode"]) {
+    if (c[key]?.includes("continuous")) {
+      try { await state.track.applyConstraints({ advanced: [{ [key]: "continuous" }] }); } catch {}
+    }
+  }
+}
+
 async function setFocus(d) {
   await state.track.applyConstraints({ advanced: [{ focusMode: "manual", focusDistance: d }] });
 }
@@ -159,7 +171,10 @@ const serverSink = (id) => devServer
     }
   : { frame: async () => {}, meta: async () => {} };
 
+let sweeping = false, computing = false;
+
 async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, id, lock = true, spacing = "diopter", raw, sink, onProgress, onPoints, onResult } = {}) {
+  if (sweeping || computing) throw new Error("sweep already in progress");
   if (!state.track) await start();
   const c = state.track.getCapabilities();
   if (!c.focusDistance) throw new Error("no focusDistance capability");
@@ -178,87 +193,101 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   const maxTail = tail ? 14 : 0;
   const s0 = state.track.getSettings();
   const vW = video.videoWidth || s0.width, vH = video.videoHeight || s0.height;
-  // Start GPU volume allocation now so it overlaps the 500 ms park-at-lo settle cleanly.
-  const local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, width: vW, height: vH });
-  const locked = lock ? await lockAuto() : null;
-  const canvas = raw ? new OffscreenCanvas(vW, vH) : null;
-  const frames = [];
-  const uploads = [];
-  const t0 = performance.now();
-  const imuRec = raw ? recordImu(t0) : null;
-  // Park at the start and let it settle properly before the first frame.
-  await setFocus(lo);
-  await sleep(500);
-  const reqAt = (idx) => {
-    const u = Math.min(idx, n - 1) / Math.max(1, n - 1);
-    return spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u;
-  };
-  const startFocus = (idx) => {
-    const req = reqAt(idx), ta = performance.now();
-    const p = setFocus(req).then(() => ({ req, ta, tb: performance.now() }));
-    return { req, ta, p };
-  };
-  let tLastReq = 0;
-  let pendingFocus = startFocus(0);
-  for (let i = 0; i < n + maxTail; i++) {
-    const isTail = i >= n;
-    if (isTail && performance.now() - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
-    let req, ta, tb;
-    if (!isTail) {
-      ({ req, ta, tb } = await pendingFocus.p);
-      if (i === n - 1) tLastReq = ta;
-    } else {
-      req = hi; ta = tb = performance.now();
-    }
-    if (!isTail && settle > 0) await sleep(settle);
-    let meta;
-    for (let k = 0; k <= (isTail ? 0 : skip); k++) meta = await nextFrame();
-    // Record arrival time immediately (before createImageBitmap / highlight / JPEG encode)
-    // so per-frame CPU jitter never leaks into lens-lag relabelling.
-    const tGrab = performance.now() - t0;
-    let blob = null, bitmap;
-    if (raw) {
-      blob = await grab(canvas, quality);
-      highlight?.frame(canvas);
-      bitmap = await createImageBitmap(canvas);
-    } else {
-      bitmap = await createImageBitmap(video);
-    }
-    // Kick off the next focus step now so applyConstraints (~12 ms) overlaps highlight & worker post.
-    if (i + 1 < n) pendingFocus = startFocus(i + 1);
-    if (!raw && (i % 6) === 0) highlight?.frame(bitmap);
-    const st = state.track.getSettings();
-    const f = {
-      file: `${String(i).padStart(3, "0")}.jpg`,
-      focus_requested: req,
-      focus_reported: st.focusDistance,
-      t_req_ms: ta - t0,
-      t_grab_ms: tGrab,
-      orientation: i === 0 ? orientation.snapshot() : undefined,
-      t_apply_ms: tb - ta,
-      t_ms: performance.now() - t0,
-      media_time: meta?.mediaTime,
-      frame_ts: meta?.captureTime ?? meta?.presentationTime,
-      expected_display_ts: meta?.expectedDisplayTime,
+  sweeping = true;
+  syncSweepBtn();
+  let imuRec = null, local = null, metaObj = null;
+  try {
+    // Start GPU volume allocation now so it overlaps the 500 ms park-at-lo settle cleanly.
+    local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
+    const locked = lock ? await lockAuto() : null;
+    const canvas = raw ? new OffscreenCanvas(vW, vH) : null;
+    const frames = [];
+    const uploads = [];
+    const t0 = performance.now();
+    imuRec = raw ? recordImu(t0) : null;
+    // Park at the start and let it settle properly before the first frame.
+    await setFocus(lo);
+    await sleep(500);
+    const reqAt = (idx) => {
+      const u = Math.min(idx, n - 1) / Math.max(1, n - 1);
+      return spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u;
     };
-    frames.push(f);
-    if (raw && sink) uploads.push(sink.frame(i, blob, f));
-    local.frame(i, bitmap, f);
-    onProgress?.(Math.min(i + 1, n), n);
-    status(isTail ? `finishing…` : `sweeping ${i + 1}/${n}`);
-    log(`frame ${i + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
+    const startFocus = (idx) => {
+      const req = reqAt(idx), ta = performance.now();
+      const p = setFocus(req).then(() => ({ req, ta, tb: performance.now() }));
+      return { req, ta, p };
+    };
+    let tLastReq = 0;
+    let pendingFocus = startFocus(0);
+    for (let i = 0; i < n + maxTail; i++) {
+      const isTail = i >= n;
+      if (isTail && performance.now() - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
+      let req, ta, tb;
+      if (!isTail) {
+        ({ req, ta, tb } = await pendingFocus.p);
+        if (i === n - 1) tLastReq = ta;
+      } else {
+        req = hi; ta = tb = performance.now();
+      }
+      if (!isTail && settle > 0) await sleep(settle);
+      let meta;
+      for (let k = 0; k <= (isTail ? 0 : skip); k++) meta = await nextFrame();
+      // Record arrival time immediately (before createImageBitmap / highlight / JPEG encode)
+      // so per-frame CPU jitter never leaks into lens-lag relabelling.
+      const tGrab = performance.now() - t0;
+      let blob = null, bitmap;
+      if (raw) {
+        blob = await grab(canvas, quality);
+        highlight?.frame(canvas);
+        bitmap = await createImageBitmap(canvas);
+      } else {
+        bitmap = await createImageBitmap(video);
+      }
+      // Kick off the next focus step now so applyConstraints (~12 ms) overlaps highlight & worker post.
+      if (i + 1 < n) pendingFocus = startFocus(i + 1);
+      if (!raw && (i % 6) === 0) highlight?.frame(bitmap);
+      const st = state.track.getSettings();
+      const f = {
+        file: `${String(i).padStart(3, "0")}.jpg`,
+        focus_requested: req,
+        focus_reported: st.focusDistance,
+        t_req_ms: ta - t0,
+        t_grab_ms: tGrab,
+        orientation: i === 0 ? orientation.snapshot() : undefined,
+        t_apply_ms: tb - ta,
+        t_ms: performance.now() - t0,
+        media_time: meta?.mediaTime,
+        frame_ts: meta?.captureTime ?? meta?.presentationTime,
+        expected_display_ts: meta?.expectedDisplayTime,
+      };
+      frames.push(f);
+      if (raw && sink) uploads.push(sink.frame(i, blob, f));
+      local.frame(i, bitmap, f);
+      onProgress?.(Math.min(i + 1, n), n);
+      status(isTail ? `finishing…` : `sweeping ${i + 1}/${n}`);
+      log(`frame ${i + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
+    }
+    const imu = imuRec ? imuRec.stop() : null;
+    imuRec = null;
+    if (uploads.length) await Promise.all(uploads);
+    metaObj = {
+      id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, raw },
+      t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames,
+      orientation: frames[0]?.orientation ?? orientation.snapshot(),
+      ...(imu ? { imu } : {}),
+    };
+    if (raw && sink) await sink.meta(metaObj);
+    log("sweep done", id, `${frames.length} frames in ${metaObj.total_ms.toFixed(0)} ms (${raw ? "raw" : "fast"})`);
+  } finally {
+    imuRec?.stop();
+    highlight?.done();
+    sweeping = false;
+    await unlockAuto();
+    syncSweepBtn();
   }
-  const imu = imuRec ? imuRec.stop() : null;
-  if (uploads.length) await Promise.all(uploads);
-  const metaObj = {
-    id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, raw },
-    t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames, orientation: orientation.snapshot(),
-    ...(imu ? { imu } : {}),
-  };
-  if (raw && sink) await sink.meta(metaObj);
-  highlight?.done();
-  log("sweep done", id, `${frames.length} frames in ${metaObj.total_ms.toFixed(0)} ms (${raw ? "raw" : "fast"})`);
   status("computing depth…");
+  computing = true;
+  syncSweepBtn();
   local.finish(metaObj)
     .then(async (r) => {
       showResult(r, metaObj);
@@ -268,22 +297,18 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       log("depth failed", String(e));
       status(`depth failed: ${e.message}`);
       if (onResult && pairedWire?.open) pairedWire.send({ type: "error", message: String(e) });
+    })
+    .finally(() => {
+      computing = false;
+      syncSweepBtn();
     });
-  return { id, total_ms: metaObj.total_ms, frames: frames.length };
+  return { id, total_ms: metaObj.total_ms, frames: metaObj.frames.length };
 }
 
 // On-device depth: the same WebGPU worker as the desktop viewer, fed each sweep frame as it is
 // grabbed, so the per-frame work overlaps the sweep and the phone can show the result in 3D.
-// Pipeline overrides from the URL, as in the viewer: e.g. ?halvings=1 for half resolution.
-function urlOpts() {
-  const q = new URLSearchParams(location.search), opts = {};
-  for (const k of ["win", "halvings", "peak", "agg", "eps", "norm", "sharp"])
-    if (q.has(k)) opts[{ peak: "peakR", agg: "aggR", eps: "aggEps" }[k] ?? k] = +q.get(k);
-  return opts;
-}
-
 const localDepth = (() => {
-  let worker = null, onMsg = () => {}, seq = 0;
+  let worker = null, onMsg = () => {}, rejectPending = null, seq = 0;
   const get = () => {
     if (!worker) {
       worker = new Worker(new URL("./dff-worker.js", import.meta.url), { type: "module" });
@@ -293,17 +318,20 @@ const localDepth = (() => {
     return worker;
   };
   return {
-    begin(frames = 40, { onPoints = null, early = false, width = 0, height = 0 } = {}) {
+    begin(frames = 40, { onPoints = null, early = false, lag = true, width = 0, height = 0 } = {}) {
       const w = get();
+      rejectPending?.(new Error("superseded by new sweep"));
+      rejectPending = null;
       let pushMs = 0;
       const mySeq = ++seq;
-      w.postMessage({ type: "begin", opts: { frames, width, height, ...urlOpts() }, lag: true, early });
+      w.postMessage({ type: "begin", opts: { frames, width, height, ...urlOpts() }, lag, early });
       const result = new Promise((res, rej) => {
+        rejectPending = rej;
         onMsg = (m) => {
           if (m.type === "points") onPoints?.(m);
           if (m.type === "pushed") pushMs += m.ms;
-          if (m.type === "result" && m.seq === mySeq) res({ ...m, pushMs });
-          if (m.type === "error") rej(new Error(m.message));
+          if (m.type === "result" && m.seq === mySeq) { rejectPending = null; res({ ...m, pushMs }); }
+          if (m.type === "error") { rejectPending = null; rej(new Error(m.message)); }
         };
       });
       return {
@@ -336,7 +364,7 @@ function updateHint3d() {
   else h.textContent = "drag to orbit · pinch to zoom · double-tap to reset";
 }
 function showResult({ result, colours }, meta) {
-  const capOri = meta?.frames?.[0]?.orientation ?? meta?.orientation ?? null;
+  const capOri = captureOrientation(meta);
   const { points } = view3d.show(result, colours, { screenAngle: capOri?.angle ?? 0, orientation: capOri });
   stage.classList.add("in3d");
   document.getElementById("legend").hidden = true;
@@ -382,7 +410,7 @@ document.getElementById("b-camera").onclick = showCamera;
 // Dev: run a stored stack (dev server /stacks/<id>) through the on-device depth and 3D view.
 async function replay(id) {
   const meta = await fetch(`stacks/${id}/meta.json`).then((r) => r.json());
-  const local = localDepth.begin(meta.frames.length);
+  const local = localDepth.begin(meta.frames.length, { lag: meta.params?.settle === 0 });
   for (const [i, f] of meta.frames.entries()) {
     const bitmap = await createImageBitmap(await fetch(`stacks/${id}/${f.file}`).then((r) => r.blob()));
     local.frame(i, bitmap, f);
@@ -574,10 +602,13 @@ async function startPaired(pairing) {
   window.dffLink = link;
 }
 
-window.dff = { start, caps, lockAuto, setFocus, sweep, settleProbe, log, orientation, view3d, showCamera, replay };
+window.dff = { start, caps, lockAuto, unlockAuto, setFocus, sweep, settleProbe, log, orientation, view3d, showCamera, replay };
 const sweepBtn = document.getElementById("sweep");
 const cameraLive = () => state.track?.readyState === "live";
-function syncSweepBtn() { sweepBtn.textContent = cameraLive() ? "Sweep" : "Start camera"; }
+function syncSweepBtn() {
+  sweepBtn.textContent = cameraLive() ? "Sweep" : "Start camera";
+  sweepBtn.disabled = sweeping || computing;
+}
 const pairing = pairFromUrl(location.href);
 const replayId = new URLSearchParams(location.search).get("stack");
 if (pairing) {
@@ -590,6 +621,7 @@ if (pairing) {
 // The same fast continuous sweep the viewer asks for (lens lag is corrected afterwards).
 // When paired over WebRTC, tapping Sweep on the phone also streams live points + result to desktop.
 sweepBtn.onclick = () => {
+  if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
   const params = { n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0 };
   if (pairedWire?.open) {

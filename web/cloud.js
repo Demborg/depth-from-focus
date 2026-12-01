@@ -86,3 +86,57 @@ export function cloudMask(r, d, { conf = 1.6, edge = 0.02, blob = 0.002 } = {}) 
   dropBlobs(Z, keep, r.w, r.h, edge > 0 ? edge : 0.06, blob * n);
   return { Z, keep };
 }
+
+/** Pipeline overrides from the URL query string, e.g. ?halvings=1 or ?agg=0&norm=0. */
+export function urlOpts(search = location.search) {
+  const q = new URLSearchParams(search), opts = {};
+  for (const k of ["win", "halvings", "peak", "agg", "eps", "norm"])
+    if (q.has(k)) opts[{ peak: "peakR", agg: "aggR", eps: "aggEps" }[k] ?? k] = +q.get(k);
+  return opts;
+}
+
+/** Capture orientation at frame 0 (the reference frame all other frames are aligned to). */
+export const captureOrientation = (meta) => meta?.frames?.[0]?.orientation ?? meta?.orientation ?? null;
+
+/** Format a distance in metres as cm / m. */
+export const formatDist = (m) => (m < 1 ? `${(m * 100).toFixed(1)} cm` : `${m.toFixed(3)} m`);
+
+/** Project kept depth pixels into levelled world positions, RGB [0..1] colours, depths and optional
+ *  perspective point sizes. Returns tightly-sized views ready for Three.js BufferAttributes. */
+export function buildCloudBuffers(r, d, colours, T, maskOpts, { pointScale = 0 } = {}) {
+  const f = focalPx(r.w, r.h), cx = r.w / 2, cy = r.h / 2, n = r.w * r.h;
+  const [c0, c1, c2] = [T(1, 0, 0), T(0, 1, 0), T(0, 0, 1)];
+  const { Z, keep } = cloudMask(r, d, maskOpts);
+  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), zs = new Float32Array(n);
+  const psize = pointScale > 0 ? new Float32Array(n) : null;
+  let k = 0;
+  for (let y = 0; y < r.h; y++) {
+    const v = (y + 0.5 - cy) / f;
+    for (let x = 0; x < r.w; x++) {
+      const p = y * r.w + x;
+      if (!keep[p]) continue;
+      const z = Z[p], X = ((x + 0.5 - cx) / f) * z, Y = v * z, o = k * 3;
+      pos[o] = c0[0] * X + c1[0] * Y + c2[0] * z;
+      pos[o + 1] = c0[1] * X + c1[1] * Y + c2[1] * z;
+      pos[o + 2] = c0[2] * X + c1[2] * Y + c2[2] * z;
+      col[o] = colours[p * 3] / 255; col[o + 1] = colours[p * 3 + 1] / 255; col[o + 2] = colours[p * 3 + 2] / 255;
+      if (psize) psize[k] = (pointScale * z) / f;
+      zs[k++] = z;
+    }
+  }
+  return {
+    count: k, f, basis: [c0, c1, c2],
+    pos: pos.subarray(0, k * 3), col: col.subarray(0, k * 3), zs: zs.subarray(0, k),
+    psize: psize ? psize.subarray(0, k) : null,
+  };
+}
+
+/** 8 line-segment vertex positions (48 floats) for a camera frustum gizmo of depth `s` metres. */
+export function frustumPositions(T, f, w, h, s = 0.06) {
+  const o = T(0, 0, 0);
+  const corners = [[0, 0], [w, 0], [w, h], [0, h]].map(([x, y]) => T(((x - w / 2) / f) * s, ((y - h / 2) / f) * s, s));
+  const pts = [];
+  for (const c of corners) pts.push(...o, ...c);
+  for (let i = 0; i < 4; i++) pts.push(...corners[i], ...corners[(i + 1) % 4]);
+  return new Float32Array(pts);
+}

@@ -106,7 +106,7 @@
 
     <section>
       <h2>View</h2>
-      <div role="group">
+      <div role="group" id="depth-toggle" hidden>
         <button id="d-smooth" data-depth="smooth" aria-pressed="true">Refined</button>
         <button id="d-raw" data-depth="raw" aria-pressed="false" class="outline">Raw</button>
       </div>
@@ -149,7 +149,7 @@
   <main class="view">
     <canvas id="gl"></canvas>
     <div id="labels"></div>
-    <div id="empty"><p>The phone sweeps its lens through 40 focus settings. Each pixel's depth is where it looked sharpest, so points appear as the focus moves through the scene.</p></div>
+    <div id="empty"><p>The phone sweeps its lens through focus. Each pixel's depth is where it looked sharpest, so points appear as the focus moves through the scene.</p></div>
     <div class="hint"><span id="hint-text">drag to orbit · right-drag to pan · scroll to zoom · M to measure</span></div>
   </main>
 </div>
