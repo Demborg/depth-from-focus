@@ -754,7 +754,7 @@ document.addEventListener("visibilitychange", () => {
 sweepBtn.onclick = () => {
   if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
-  const params = { n: 48, lo: 0.12, hi: 1.6, settle: 0, skip: 0, raw: false };
+  const params = { n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0, raw: false };
   if (pairedWire?.open) {
     const wire = pairedWire;
     const raw = pairedWantRaw;
