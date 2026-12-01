@@ -266,35 +266,24 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     const uploads = [];
     const t0 = performance.now();
     imuRec = raw ? recordImu(t0) : null;
-    // Park at lo and lock exposure. Android Chrome's Camera2 manual-exposure mode resets
-    // frame duration to 33 ms (30 fps), so immediately re-apply width/height/frameRate: 60
-    // (keeping 1080p) before pre-allocating the GPU volume.
+    // Park at lo. On Android Chrome Camera2, switching exposureMode to "manual" forces
+    // SENSOR_FRAME_DURATION to 33 ms (30 fps), whereas manual focusMode alone stays at 60 fps
+    // and full 1080x1920. Skip manual exposure when the stream is already running at 60 fps
+    // (Weber-contrast ML in dff-gpu.js tolerates any tiny AE drift over a ~1 s sweep).
     await setFocus(lo);
     let locked = null, lockedFps = null, expMode = "locked";
     if (fast60) {
-      if (lock) {
-        locked = await lockAuto({ maxExpMs: 15 });
-        try {
-          await state.track.applyConstraints({
-            width: { ideal: Math.max(vW, vH) }, height: { ideal: Math.min(vW, vH) }, frameRate: { ideal: 60 },
-          });
-          expMode = "locked+reFps";
-        } catch {}
-      } else {
-        expMode = "unlocked";
-      }
-      await nextFrame();
-      const s1 = state.track.getSettings();
-      vW = video.videoWidth || s1.width; vH = video.videoHeight || s1.height;
       local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: true, width: vW, height: vH });
-      await sleep(280);
-      lockedFps = await measureFps(5);
-      if (lock && (state.startFps?.fps ?? 0) >= 45 && lockedFps.fps < 45) {
-        try { await state.track.applyConstraints({ advanced: [{ exposureMode: "continuous" }] }); } catch {}
-        await sleep(80);
-        lockedFps = await measureFps(4);
-        expMode = "autoFor60";
+      const isHighFps = (state.startFps?.fps ?? 0) >= 45;
+      if (lock && !isHighFps) {
+        locked = await lockAuto({ maxExpMs: 15 });
+        expMode = "locked30";
+      } else {
+        locked = state.track.getSettings();
+        expMode = isHighFps ? "autoFor60" : "unlocked";
       }
+      await sleep(340);
+      lockedFps = await measureFps(5);
     } else {
       local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
       locked = lock ? await lockAuto() : null;
@@ -309,7 +298,10 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       // zero-copy VideoFrame while pacing applyConstraints(focusDistance) at ~30 Hz (32 ms/step)
       // so Camera2 never stalls mid-sweep while the VCM lens glides smoothly through focus.
       const frameMs = Math.min(40, Math.max(15, lockedFps?.med || 33.3));
-      const sweepMs = Math.max(650, n * frameMs);
+      // Target ~50 sweep frames (+ ~18 tail = ~68 total) at 60 fps (~0.85 s sweep + 0.3 s tail),
+      // keeping total frame count & Mali finishMs right in the 1.1 s sweet spot.
+      const sweepFrames = frameMs < 22 ? Math.min(n, 50) : n;
+      const sweepMs = Math.max(650, sweepFrames * frameMs);
       const maxFrames = n + maxTail + 12;
       focusCmds = [{ t_req_ms: tSweep0 - t0, focus_requested: lo, t_apply_ms: 0 }];
       let focusDone = false, tLastReq = Infinity;
