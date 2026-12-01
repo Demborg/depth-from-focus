@@ -6,6 +6,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { makeLevelTransform, buildCloudBuffers, frustumPositions, formatDist } from "./cloud.js";
+import { createSplatRenderer } from "./splat.js";
 
 // Tilting the phone by an angle orbits the view by GAIN times that angle around the scene centre.
 const GAIN = 1.5;
@@ -35,8 +36,10 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
 
   let img = null; // { w, h, f } of the capture, for the field of view
   let cloud = null, grid = null, gizmo = null, levelled = false;
+  const splatRenderer = createSplatRenderer(renderer);
+  let useSplats = !!splatRenderer;
   let tilt = false, topView = false, measuring = false, atHome = true, q0 = null;
-  let onTilt = () => {}, onTop = () => {}, onMeasure = () => {};
+  let onTilt = () => {}, onTop = () => {}, onMeasure = () => {}, onSplats = () => {};
   let fly = null; // { t0, p0, p1, c0, c1, q0, q1 }
 
   // Locked top-down map state: camera sits directly above topCenter along +Y, oriented with
@@ -535,13 +538,16 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     if (gizmo) gizmo.visible = moved;
     if (grid) grid.visible = moved && levelled;
     updateOverlays();
-    renderer.render(scene, camera);
+    if (useSplats && splatRenderer && cloud?.visible) {
+      splatRenderer.render(scene, camera, cloud);
+    } else {
+      renderer.render(scene, camera);
+    }
   }
   renderer.setAnimationLoop(frame);
 
-  // Points are splats sized to their pixel's footprint on the surface (z / f), so they tile at the
-  // capture pose at any resolution and keep their physical size as you zoom or orbit.
-  const splatSize = () => camera.zoom / Math.tan((camera.fov * Math.PI) / 360);
+  // Fallback dots mode: metric points sized to ~1.2x pixel footprint on the surface (z / f).
+  const splatSize = () => (1.2 * camera.zoom) / Math.tan((camera.fov * Math.PI) / 360);
   const material = new THREE.PointsMaterial({ size: 1, sizeAttenuation: true, vertexColors: true });
   material.onBeforeCompile = (sh) => {
     sh.vertexShader = sh.vertexShader
@@ -567,7 +573,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     const d = depth === "smooth" ? r.diopterSmooth : r.diopter;
     levelled = !!captureOrientation?.quaternion;
     const T = makeLevelTransform(captureOrientation);
-    const { count: k, f, basis: [c0, c1, c2], pos, col, zs: allZs, psize } = buildCloudBuffers(r, d, colours, T, undefined, { pointScale: 1.2 });
+    const { count: k, f, basis: [c0, c1, c2], pos, col, zs: allZs, psize, norm } = buildCloudBuffers(r, d, colours, T, undefined, { pointScale: 1, normals: !!splatRenderer });
     const m = new THREE.Matrix4().makeBasis(
       new THREE.Vector3(c0[0], c0[1], c0[2]),
       new THREE.Vector3(-c1[0], -c1[1], -c1[2]),
@@ -586,6 +592,11 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
     g.setAttribute("color", new THREE.BufferAttribute(col, 3));
     g.setAttribute("psize", new THREE.BufferAttribute(psize, 1));
+    if (norm && splatRenderer) {
+      g.setAttribute("normal", new THREE.BufferAttribute(norm, 3, true));
+      splatRenderer.setGeometry(g);
+      splatRenderer.setScale(1.3);
+    }
     img = { w: r.w, h: r.h, f };
     canvas.hidden = false;
     resize();
@@ -611,13 +622,20 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     get tilt() { return tilt; },
     get top() { return topView; },
     get measuring() { return measuring; },
+    get splats() { return useSplats; },
+    get splatsSupported() { return !!splatRenderer; },
     get segments() { return segs.map(({ a, b }) => ({ a: a.toArray(), b: b.toArray(), d: a.distanceTo(b) })); },
     set onTilt(fn) { onTilt = fn; },
     set onTop(fn) { onTop = fn; },
     set onMeasure(fn) { onMeasure = fn; },
+    set onSplats(fn) { onSplats = fn; },
     setTilt,
     setTop,
     setMeasure,
+    setSplats(on) {
+      useSplats = !!on && !!splatRenderer;
+      onSplats(useSplats);
+    },
     clearMeasure,
     tapAt,
     /** result/colours from dff-worker.js: builds the gravity-levelled cloud and starts at the exact

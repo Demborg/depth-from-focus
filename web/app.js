@@ -393,6 +393,9 @@ const setPressed = (id, on) => {
 };
 view3d.onTilt = () => updateHint3d();
 view3d.onTop = (on) => { setPressed("b-top", on); updateHint3d(); };
+view3d.onSplats = (on) => { setPressed("b-splats", on); };
+if (!view3d.splatsSupported) document.getElementById("b-splats").hidden = true;
+else setPressed("b-splats", view3d.splats);
 view3d.onMeasure = ({ on, count, pending, summary }) => {
   setPressed("b-measure", on);
   document.getElementById("b-mclear").hidden = count === 0 && !pending;
@@ -419,6 +422,7 @@ async function replay(id) {
 }
 document.getElementById("b-top").onclick = () => view3d.setTop(!view3d.top);
 document.getElementById("b-measure").onclick = () => view3d.setMeasure(!view3d.measuring);
+document.getElementById("b-splats").onclick = () => view3d.setSplats(!view3d.splats);
 document.getElementById("b-mclear").onclick = () => view3d.clearMeasure();
 
 // Probe lens settling: jump between two focus values and record per-frame sharpness of a

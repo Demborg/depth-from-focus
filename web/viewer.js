@@ -8,6 +8,7 @@ import { pairString, parsePairString } from "./net/signal.js";
 import { unpackPoints, unpackResult, unpackAifJpeg } from "./net/pack.js";
 import { laggedDiopters } from "./lag.js";
 import { focalPx, makeLevelTransform, urlOpts, captureOrientation, buildCloudBuffers, frustumPositions, formatDist } from "./cloud.js";
+import { createSplatRenderer } from "./splat.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -41,6 +42,8 @@ camera.position.set(0, 0.2, 0.6);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 let cloud = null, grid = null, phoneGizmo = null;
+const splatRenderer = createSplatRenderer(renderer);
+let renderMode = new URLSearchParams(location.search).get("render") === "dots" || !splatRenderer ? "dots" : "splats";
 
 function resize() {
   const r = $("gl").getBoundingClientRect();
@@ -50,7 +53,16 @@ function resize() {
 }
 addEventListener("resize", resize);
 resize();
-renderer.setAnimationLoop(() => { controls.update(); measure.frame(); renderer.render(scene, camera); });
+function renderFrame() {
+  controls.update();
+  measure.frame();
+  if (renderMode === "splats" && splatRenderer && cloud?.visible) {
+    splatRenderer.render(scene, camera, cloud);
+  } else {
+    renderer.render(scene, camera);
+  }
+}
+renderer.setAnimationLoop(renderFrame);
 
 // ---------------------------------------------------------------- capture state
 // Depth runs in a module worker (web/dff-worker.js): frames are decoded off the main thread and
@@ -203,20 +215,31 @@ function syncDepthToggle(r) {
   }
 }
 
+let lastBuildMs = 0;
+
 function build() {
   if (!capture) return;
+  const tb = performance.now();
   $("empty").hidden = true;
   const { result: r, colours, meta } = capture;
   const d = view.depth === "smooth" ? r.diopterSmooth : r.diopter;
   const T = makeTransform(meta);
-  const { count: k, f, pos, col, zs } = buildCloudBuffers(r, d, colours, T, view);
+  const wantNormals = !!splatRenderer;
+  const { count: k, f, pos, col, zs, psize, norm } = buildCloudBuffers(r, d, colours, T, view, { normals: wantNormals });
   disposeObj(cloud);
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
   g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  if (norm && psize) {
+    g.setAttribute("normal", new THREE.BufferAttribute(norm, 3, true));
+    g.setAttribute("psize", new THREE.BufferAttribute(psize, 1));
+    splatRenderer.setGeometry(g);
+    splatRenderer.setScale(view.size * 0.65);
+  }
   const mat = new THREE.PointsMaterial({ size: view.size, sizeAttenuation: false, vertexColors: true });
   cloud = new THREE.Points(g, mat);
   scene.add(cloud);
+  lastBuildMs = performance.now() - tb;
   $("s-pts").textContent = k.toLocaleString();
   // Percentiles from every 16th point: plenty for a range readout, and cheap at full res.
   const sample = (get) => { const a = new Float32Array(Math.ceil(k / 16)); for (let i = 0, j = 0; i < k; i += 16) a[j++] = get(i); return a.sort(); };
@@ -259,13 +282,33 @@ bindRange("r-far", "o-far", (v) => `${v} cm`, () => {});
 bindRange("r-conf", "o-conf", (v) => v.toFixed(2), (v) => { view.conf = v; build(); });
 bindRange("r-edge", "o-edge", (v) => (v > 0 ? `${v.toFixed(1)}%` : "off"), (v) => { view.edge = v / 100; build(); });
 bindRange("r-blob", "o-blob", (v) => (v > 0 ? `${v.toFixed(2)}%` : "off"), (v) => { view.blob = v / 100; build(); });
-bindRange("r-size", "o-size", (v) => v.toFixed(2), (v) => { view.size = v; if (cloud) cloud.material.size = v; });
+bindRange("r-size", "o-size", (v) => v.toFixed(2), (v) => {
+  view.size = v;
+  if (cloud) cloud.material.size = v;
+  splatRenderer?.setScale(v * 0.65);
+});
 $("c-level").addEventListener("change", (e) => { view.level = e.target.checked; measure.clear(); if (capture) capture.framed = false; build(); });
 document.querySelectorAll("[data-depth]").forEach((b) => b.addEventListener("click", () => {
   view.depth = b.dataset.depth;
   document.querySelectorAll("[data-depth]").forEach((o) => { o.setAttribute("aria-pressed", o === b); o.classList.toggle("outline", o !== b); });
   build();
 }));
+function syncRenderToggle() {
+  document.querySelectorAll("[data-render]").forEach((o) => {
+    const on = o.dataset.render === renderMode;
+    o.setAttribute("aria-pressed", on);
+    o.classList.toggle("outline", !on);
+  });
+}
+function setRenderMode(mode) {
+  renderMode = mode === "splats" && splatRenderer ? "splats" : "dots";
+  syncRenderToggle();
+  if (capture && renderMode === "splats" && !cloud?.geometry.getAttribute("normal")) build();
+  renderFrame();
+}
+if (!splatRenderer) $("render-toggle").hidden = true;
+document.querySelectorAll("[data-render]").forEach((b) => b.addEventListener("click", () => setRenderMode(b.dataset.render)));
+syncRenderToggle();
 
 // ---------------------------------------------------------------- replay a stored stack (?stack=id)
 async function replay(id) {
@@ -580,7 +623,12 @@ const measure = (() => {
 // Main-thread long tasks (>50 ms), for checking that depth work stays off the page.
 const longTasks = [];
 try { new PerformanceObserver((l) => longTasks.push(...l.getEntries().map((e) => Math.round(e.duration)))).observe({ type: "longtask" }); } catch {}
-window.viewer = { longTasks, measure, sweep: () => $("b-sweep").click(), link, camera, controls, get capture() { return capture; }, get cloud() { return cloud; } };
+window.viewer = {
+  longTasks, measure, sweep: () => $("b-sweep").click(), link, camera, controls, renderer, renderFrame,
+  get capture() { return capture; }, get cloud() { return cloud; }, get buildMs() { return lastBuildMs; },
+  get renderMode() { return renderMode; },
+  setRenderMode,
+};
 
 const stackId = new URLSearchParams(location.search).get("stack");
 if (stackId) {
