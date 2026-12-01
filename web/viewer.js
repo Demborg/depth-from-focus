@@ -102,7 +102,7 @@ function newIngest({ lag = true, orientation = null, frames = 40 } = {}) {
     async finish(meta) {
       await chain;
       const t = meta.frames.every((f) => f.t_req_ms != null) && meta.params?.settle === 0;
-      const dio = t ? laggedDiopters(meta.frames) : meta.frames.map((f) => 1 / f.focus_requested);
+      const dio = t ? laggedDiopters(meta.frames, undefined, meta.focus_cmds) : meta.frames.map((f) => 1 / f.focus_requested);
       tFinish = performance.now();
       worker.postMessage({ type: "finish", diopters: dio });
       const m = await progress;
@@ -446,6 +446,7 @@ link.addEventListener("wire", (e) => {
         $("s-wasm").textContent = `phone +${((m.finishWallMs ?? m.finishMs ?? 0) / 1000).toFixed(2)} s`;
         $("s-ori").textContent = ori ? ori.source.replace("Sensor", "") : "none";
         ui.log(`${liveCount.toLocaleString()} live preview points, then refined ${res.w}x${res.h} (${(m.file.size / 1024).toFixed(0)} KB depth, ${m.packMs ?? 0} ms pack)`);
+        if (meta.perf) ui.log("perf:", JSON.stringify(meta.perf));
         syncDepthToggle(res);
         build();
         ui.status("Phone linked", "linked");

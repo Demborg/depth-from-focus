@@ -48,7 +48,7 @@ onmessage = ({ data: m }) => {
       session ??= dff.begin(opts);
       const n = await session.push(m.bitmap);
       metas[m.i] = m.meta;
-      if (early && m.meta) await streamDecided();
+      if (early && m.meta && (n % 3) === 0) await streamDecided();
       postMessage({ type: "pushed", n, ms: performance.now() - t });
     } finally {
       m.bitmap.close();
