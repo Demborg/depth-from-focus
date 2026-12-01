@@ -79,10 +79,22 @@ async function measureFps(samples = 6) {
 
 async function start({ width = 1920, height = 1080 } = {}) {
   if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
-  state.stream = await navigator.mediaDevices.getUserMedia({
-    audio: false,
-    video: { facingMode: { exact: "environment" }, width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: 60 } },
-  });
+  const baseVideo = { facingMode: { exact: "environment" }, width: { ideal: width }, height: { ideal: height } };
+  // Requesting min: 55 makes Android Camera2 pick the fixed [60, 60] AE FPS range instead of
+  // variable [15, 60], holding 60 fps even in dim indoor light by bumping ISO instead of shutter.
+  state.fpsConstraint = "min55";
+  try {
+    state.stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { ...baseVideo, frameRate: { min: 55, ideal: 60 } },
+    });
+  } catch {
+    state.fpsConstraint = "ideal60";
+    state.stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { ...baseVideo, frameRate: { ideal: 60 } },
+    });
+  }
   state.track = state.stream.getVideoTracks()[0];
   state.track.addEventListener("ended", () => { syncSweepBtn(); });
   video.srcObject = state.stream;
@@ -90,16 +102,16 @@ async function start({ width = 1920, height = 1080 } = {}) {
   const fps = await measureFps(6);
   state.startFps = fps;
   const info = caps();
-  log(`camera started ${info.settings.width}x${info.settings.height} @ ${fps.fps}fps (dt med=${fps.med} min=${fps.min} max=${fps.max}ms, set=${info.settings.frameRate}, exp=${((info.settings.exposureTime ?? 0) / 10).toFixed(1)}ms, iso=${info.settings.iso})`);
+  log(`camera started ${info.settings.width}x${info.settings.height} @ ${fps.fps}fps (${state.fpsConstraint}, dt med=${fps.med} min=${fps.min} max=${fps.max}ms, set=${info.settings.frameRate}, exp=${((info.settings.exposureTime ?? 0) / 10).toFixed(1)}ms, iso=${info.settings.iso})`);
   fitStage();
   syncSweepBtn();
   status(`ready · ${Math.round(fps.fps)}fps`);
   lastDebugText = JSON.stringify({
-    stage: "start", res: `${info.settings.width}x${info.settings.height}`,
+    stage: "start", res: `${info.settings.width}x${info.settings.height}`, fpsConstraint: state.fpsConstraint,
     startFps: fps, capFps: info.capabilities.frameRate, setFps: info.settings.frameRate,
     expMs: +((info.settings.exposureTime ?? 0) / 10).toFixed(1), iso: info.settings.iso,
   });
-  remoteLog({ kind: "caps", ...info, startFps: fps });
+  remoteLog({ kind: "caps", ...info, startFps: fps, fpsConstraint: state.fpsConstraint });
   return info;
 }
 
@@ -268,22 +280,21 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     imuRec = raw ? recordImu(t0) : null;
     // Park at lo. On Android Chrome Camera2, switching exposureMode to "manual" forces
     // SENSOR_FRAME_DURATION to 33 ms (30 fps), whereas manual focusMode alone stays at 60 fps
-    // and full 1080x1920. Skip manual exposure when the stream is already running at 60 fps
-    // (Weber-contrast ML in dff-gpu.js tolerates any tiny AE drift over a ~1 s sweep).
+    // and full 1080x1920. Measure live FPS right after setFocus(lo) (so a dark startup frame
+    // doesn't stick us in 30 fps) and skip manual exposure whenever the stream is >= 45 fps.
     await setFocus(lo);
     let locked = null, lockedFps = null, expMode = "locked";
     if (fast60) {
       local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: true, width: vW, height: vH });
-      const isHighFps = (state.startFps?.fps ?? 0) >= 45;
-      if (lock && !isHighFps) {
+      await sleep(280);
+      lockedFps = await measureFps(5);
+      if (lock && lockedFps.fps < 45) {
         locked = await lockAuto({ maxExpMs: 15 });
         expMode = "locked30";
       } else {
         locked = state.track.getSettings();
-        expMode = isHighFps ? "autoFor60" : "unlocked";
+        expMode = lockedFps.fps >= 45 ? "autoFor60" : "unlocked";
       }
-      await sleep(340);
-      lockedFps = await measureFps(5);
     } else {
       local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
       locked = lock ? await lockAuto() : null;
@@ -427,6 +438,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     const bigGaps = dtMedia.filter((v) => v > 25).sort((a, b) => b - a).slice(0, 6).map((v) => +v.toFixed(1));
     const applySt = statsMs((focusCmds ?? frames).map((x) => x.t_apply_ms).filter((v) => v > 0));
     const perf = {
+      fpsConstraint: state.fpsConstraint,
       startFps: state.startFps?.fps ?? 0,
       lockedFps: lockedFps?.fps ?? 0,
       expMode,
