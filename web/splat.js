@@ -27,7 +27,7 @@ out float vRadius;
 void main() {
   vec4 pe = modelViewMatrix * vec4(position, 1.0);
   float d = -pe.z;
-  if (d <= 0.01) {
+  if (d <= 0.004) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     return;
@@ -41,7 +41,7 @@ void main() {
     ne = normalize(mix(ne, viewDir, (0.18 - cosV) * 2.0));
   }
   float r = psize * uScale;
-  float rPx = clamp((r * uFocalY) / d, 0.75, 32.0);
+  float rPx = clamp((r * uFocalY) / d, 0.75, 64.0);
   vRadius = (rPx * d) / uFocalY;
   vCenter = pe.xyz;
   vNormal = ne;
@@ -56,7 +56,7 @@ const SPLAT_INTERSECT = /* glsl */ `
   float denom = dot(ray, vNormal);
   if (denom >= -1e-4) discard;
   float t = dot(vCenter, vNormal) / denom;
-  if (t <= 0.01) discard;
+  if (t <= 0.004) discard;
   vec3 diff = t * ray - vCenter;
   float r2 = dot(diff, diff) / (vRadius * vRadius);
   if (r2 > 1.0) discard;`;

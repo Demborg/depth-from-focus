@@ -11,7 +11,7 @@ import { createSplatRenderer } from "./splat.js";
 // Tilting the phone by an angle orbits the view by GAIN times that angle around the scene centre.
 const GAIN = 1.5;
 const FLY_MS = 280;
-const TOP_MIN_DIST = 0.06;
+const TOP_MIN_DIST = 0.015;
 const TOP_MAX_DIST = 8.0;
 
 export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
@@ -25,13 +25,14 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
   renderer.setPixelRatio(devicePixelRatio);
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x000000);
-  const camera = new THREE.PerspectiveCamera(50, 9 / 16, 0.01, 50);
+  const camera = new THREE.PerspectiveCamera(50, 9 / 16, 0.005, 50);
   const controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
   controls.dampingFactor = 0.14;
   controls.enabled = false;
   controls.rotateSpeed = 0.5;
-  controls.minDistance = 0.12;
+  controls.zoomSpeed = 1.6;
+  controls.minDistance = 0.02;
   controls.maxDistance = 10;
 
   let img = null; // { w, h, f } of the capture, for the field of view
