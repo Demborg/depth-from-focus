@@ -251,21 +251,48 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   syncSweepBtn();
   let imuRec = null, local = null, metaObj = null;
   try {
-    // Start GPU volume allocation now so it overlaps the 500 ms park-at-lo settle cleanly.
+    // Start GPU volume allocation now so it overlaps the park-at-lo settle cleanly.
     local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
-    const locked = lock ? await lockAuto({ maxExpMs: fast60 ? 15 : 0 }) : null;
     const canvas = raw ? new OffscreenCanvas(vW, vH) : null;
     const frames = [];
     const uploads = [];
     const t0 = performance.now();
     imuRec = raw ? recordImu(t0) : null;
-    // Park at the start and let the lens settle; for fast sweeps, measure live FPS during the end of the park.
+    // Park at the start and let the lens settle. For fast 60 fps sweeps, test FPS after focus
+    // lock and after exposure lock: Android Chrome's Camera2 manual-exposure mode can force
+    // SENSOR_FRAME_DURATION to 33 ms (30 fps), in which case we try re-applying frameRate: 60
+    // and fall back to continuous exposure to keep true 60 fps.
     await setFocus(lo);
-    let lockedFps = null;
+    let locked = null, focusFps = null, expFps = null, lockedFps = null, expMode = "locked";
     if (fast60) {
-      await sleep(340);
-      lockedFps = await measureFps(5);
+      await sleep(160);
+      focusFps = await measureFps(5);
+      if (lock) {
+        locked = await lockAuto({ maxExpMs: 15 });
+        await sleep(80);
+        expFps = await measureFps(5);
+        lockedFps = expFps;
+        if (focusFps.fps >= 45 && expFps.fps < 45) {
+          try { await state.track.applyConstraints({ frameRate: { ideal: 60 } }); } catch {}
+          await sleep(60);
+          lockedFps = await measureFps(4);
+          if (lockedFps.fps >= 45) {
+            expMode = "locked+reFps";
+          } else {
+            // Manual exposure forced 30 fps in Android Camera2: revert to continuous AE for 60 fps
+            // (Weber-contrast ML in dff-gpu.js tolerates small AE shifts cleanly).
+            try { await state.track.applyConstraints({ advanced: [{ exposureMode: "continuous" }] }); } catch {}
+            await sleep(80);
+            lockedFps = await measureFps(4);
+            expMode = "autoFor60";
+          }
+        }
+      } else {
+        lockedFps = focusFps;
+        expMode = "unlocked";
+      }
     } else {
+      locked = lock ? await lockAuto() : null;
       await sleep(500);
     }
     const reqAtU = (u) => (spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u);
@@ -394,7 +421,10 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     const applySt = statsMs((focusCmds ?? frames).map((x) => x.t_apply_ms).filter((v) => v > 0));
     const perf = {
       startFps: state.startFps?.fps ?? 0,
+      focusFps: focusFps?.fps ?? 0,
+      expFps: expFps?.fps ?? 0,
       lockedFps: lockedFps?.fps ?? 0,
+      expMode,
       sweepFps: dm.med > 0 ? +(1000 / dm.med).toFixed(1) : 0,
       dtMedia: dm, dtGrab: dg,
       frames: frames.length,
