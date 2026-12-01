@@ -549,11 +549,13 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
 
   // Fallback dots mode: metric points sized to ~1.2x pixel footprint on the surface (z / f).
   const splatSize = () => (1.2 * camera.zoom) / Math.tan((camera.fov * Math.PI) / 360);
+  const dotUniforms = { uCapFwd: { value: new THREE.Vector3(0, 0, -1) }, uCapF: { value: 1602 } };
   const material = new THREE.PointsMaterial({ size: 1, sizeAttenuation: true, vertexColors: true });
   material.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, dotUniforms);
     sh.vertexShader = sh.vertexShader
-      .replace("uniform float size;", "uniform float size;\nattribute float psize;")
-      .replace("gl_PointSize = size;", "gl_PointSize = size * psize;");
+      .replace("uniform float size;", "uniform float size;\nuniform vec3 uCapFwd;\nuniform float uCapF;")
+      .replace("gl_PointSize = size;", "gl_PointSize = size * max(0.0001, dot(position, uCapFwd) / uCapF);");
   };
 
   function makeFrustum(T, f, w, h) {
@@ -574,7 +576,10 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     const d = depth === "smooth" ? r.diopterSmooth : r.diopter;
     levelled = !!captureOrientation?.quaternion;
     const T = makeLevelTransform(captureOrientation);
-    const { count: k, f, basis: [c0, c1, c2], pos, col, zs: allZs, psize, norm } = buildCloudBuffers(r, d, colours, T, undefined, { pointScale: 1, normals: !!splatRenderer });
+    const buf = buildCloudBuffers(r, d, colours, T);
+    const { count: k, f, basis: [c0, c1, c2], pos, col, zs: allZs, px } = buf;
+    dotUniforms.uCapFwd.value.set(c2[0], c2[1], c2[2]);
+    dotUniforms.uCapF.value = f;
     const m = new THREE.Matrix4().makeBasis(
       new THREE.Vector3(c0[0], c0[1], c0[2]),
       new THREE.Vector3(-c1[0], -c1[1], -c1[2]),
@@ -592,10 +597,9 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
     g.setAttribute("color", new THREE.BufferAttribute(col, 3));
-    g.setAttribute("psize", new THREE.BufferAttribute(psize, 1));
-    if (norm && splatRenderer) {
-      g.setAttribute("normal", new THREE.BufferAttribute(norm, 3, true));
-      splatRenderer.setGeometry(g);
+    if (splatRenderer) {
+      g.setAttribute("aPx", new THREE.BufferAttribute(px, 2));
+      splatRenderer.setCloud(g, buf);
       splatRenderer.setScale(1.3);
     }
     img = { w: r.w, h: r.h, f };

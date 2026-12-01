@@ -225,16 +225,15 @@ function build() {
   const { result: r, colours, meta } = capture;
   const d = view.depth === "smooth" ? r.diopterSmooth : r.diopter;
   const T = makeTransform(meta);
-  const wantNormals = !!splatRenderer;
-  const { count: k, f, pos, col, zs, psize, norm } = buildCloudBuffers(r, d, colours, T, view, { normals: wantNormals });
+  const buf = buildCloudBuffers(r, d, colours, T, view);
+  const { count: k, f, pos, col, zs, px } = buf;
   disposeObj(cloud);
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
   g.setAttribute("color", new THREE.BufferAttribute(col, 3));
-  if (norm && psize) {
-    g.setAttribute("normal", new THREE.BufferAttribute(norm, 3, true));
-    g.setAttribute("psize", new THREE.BufferAttribute(psize, 1));
-    splatRenderer.setGeometry(g);
+  if (splatRenderer) {
+    g.setAttribute("aPx", new THREE.BufferAttribute(px, 2));
+    splatRenderer.setCloud(g, buf);
     splatRenderer.setScale(view.size * 0.65);
   }
   const mat = new THREE.PointsMaterial({ size: view.size, sizeAttenuation: false, vertexColors: true });
@@ -304,7 +303,6 @@ function syncRenderToggle() {
 function setRenderMode(mode) {
   renderMode = mode === "splats" && splatRenderer ? "splats" : "dots";
   syncRenderToggle();
-  if (capture && renderMode === "splats" && !cloud?.geometry.getAttribute("normal")) build();
   renderFrame();
 }
 if (!splatRenderer) $("render-toggle").hidden = true;
