@@ -434,8 +434,11 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         window.dff.lastDebug = p;
         log("DEBUG:", lastDebugText);
       }
+      // Kick off paired WebRTC packing (off-thread JPEG + deflate) before building the local
+      // 3D WebGL scene so both overlap instead of stalling desktop delivery behind view3d.show().
+      const sendP = onResult ? onResult(r, metaObj) : null;
       showResult(r, metaObj);
-      if (onResult) await onResult(r, metaObj);
+      if (sendP) await sendP;
     })
     .catch((e) => {
       log("depth failed", String(e));
@@ -723,13 +726,15 @@ const pairedFastHooks = (wire) => ({
   async onResult({ result, colours, pushMs, finishWallMs }, meta) {
     if (!wire.open) return;
     const t0 = performance.now();
-    const [aifBlob, packed] = await Promise.all([
-      packAifJpeg(colours, result.w, result.h),
-      packResult(result),
-    ]);
+    // Stream the AIF JPEG over WebRTC as soon as libjpeg finishes instead of waiting for deflate.
+    const aifP = packAifJpeg(colours, result.w, result.h).then((aifBlob) => {
+      if (wire.open) wire.send({ type: "aif", w: result.w, h: result.h }, aifBlob);
+      return aifBlob;
+    });
+    const [aifBlob, packed] = await Promise.all([aifP, packResult(result)]);
     const packMs = Math.round(performance.now() - t0);
     log(`wire send: aif ${(aifBlob.size / 1024).toFixed(0)} KB + depth ${(packed.blob.size / 1024).toFixed(0)} KB (${packMs} ms pack)`);
-    wire.send({ type: "aif", w: result.w, h: result.h }, aifBlob);
+    if (!wire.open) return;
     const { imu, ...wireMeta } = meta;
     wire.send(
       { type: "result", w: result.w, h: result.h, compressed: packed.compressed, meta: wireMeta, pushMs, finishMs: result.finishMs, finishWallMs, packMs },
