@@ -1,17 +1,19 @@
-// Surface-aligned Elliptical Weighted Average (EWA) Gaussian splatting in WebGL2 (Botsch/Zwicker).
+// Surface-aligned Anisotropic Elliptical Weighted Average (EWA) Gaussian splatting in WebGL2
+// (Botsch/Zwicker):
 //
-// Normals & metric splat footprints are baked once per cloud on the GPU (<1 ms):
-//   Bake A/B (smoothH, smoothV): separable 7x7 masked box smooth on the R32F depth texture.
-//   Bake C   (norm):             central-difference camera-ray normals + 1/cos(theta) metric radius
-//                                packed into an RGBA16F texture sampled via texelFetch per vertex.
+// Normals, bilateral depth denoise & capture-incidence cosines are baked once per cloud on the GPU:
+//   Bake A/B (smoothH, smoothV): separable 11x11 depth-aware bilateral smooth on the R32F depth
+//                                texture (flattens surface micro-ripples without crossing edges).
+//   Bake C   (norm):             bilateral-smoothed camera-ray normals (octahedral-packed in RG),
+//                                ray-aligned denoise ratio (B), and true capture-ray cos(theta) (A).
 //
 // Each frame renders 3 lightweight passes:
-//   Pass 1 (depth):   ray-plane intersect gl_PointCoord onto each surfel disk, writing depth pushed
-//                     back by tolerance eps so co-planar neighbors share the front surface.
+//   Pass 1 (depth):   ray-plane intersect gl_PointCoord onto each anisotropic elliptical surfel,
+//                     culling grazing occlusion curtains and writing epsilon-offset depth.
 //   Pass 2 (accum):   additively accumulate Gaussian-weighted RGB (w * color, w) into RGBA16F for
 //                     all surfels passing Pass 1's depth test (order-independent, zero sorting).
-//   Pass 3 (resolve): normalize accum.rgb / accum.a onto the main framebuffer while copying the
-//                     splatted depth so grid, gizmo, and measurement lines occlude cleanly.
+//   Pass 3 (resolve): normalize accum.rgb / accum.a with outer-silhouette anti-aliasing onto the
+//                     main framebuffer while copying splat depth for scene overlays.
 import * as THREE from "three";
 
 const QUAD_VERT = /* glsl */ `
@@ -23,43 +25,55 @@ void main() {
   gl_Position = vec4(position.xy, 0.0, 1.0);
 }`;
 
-const SMOOTH_H_FRAG = /* glsl */ `
+// Separable 11x11 depth-aware bilateral smooth (sigma_s = 3.2 px, sigma_r = 1.5% depth, hard
+// jump cutoff 3.2%): flattens flat-surface depth ripples without bleeding across depth edges.
+const bilateralFrag = (srcName, axis) => /* glsl */ `
 precision highp float;
-uniform sampler2D tDepth;
+uniform sampler2D ${srcName};
 uniform ivec2 uSize;
 out vec4 fragColor;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  float s = 0.0, c = 0.0;
-  for (int dx = -3; dx <= 3; dx++) {
-    int x = p.x + dx;
-    if (x >= 0 && x < uSize.x) {
-      float z = texelFetch(tDepth, ivec2(x, p.y), 0).r;
-      if (z > 0.0) { s += z; c += 1.0; }
+  float z0 = texelFetch(${srcName}, p, 0).r;
+  if (z0 <= 0.0) { fragColor = vec4(0.0); return; }
+  float invSigR = 1.0 / (0.015 * z0);
+  float lim = 0.032 * z0;
+  float s = z0, c = 1.0;
+  for (int d = -5; d <= 5; d++) {
+    if (d == 0) continue;
+    ivec2 q = p + ivec2(${axis === "x" ? "d, 0" : "0, d"});
+    if (q.${axis} >= 0 && q.${axis} < uSize.${axis}) {
+      float z = texelFetch(${srcName}, q, 0).r;
+      if (z > 0.0) {
+        float dz = z - z0;
+        if (abs(dz) <= lim) {
+          float dr = dz * invSigR;
+          float w = exp(-0.0488 * float(d * d) - 0.5 * dr * dr);
+          s += w * z; c += w;
+        }
+      }
     }
   }
-  fragColor = vec4(s, c, 0.0, 0.0);
+  fragColor = vec4(s / c, 0.0, 0.0, 0.0);
 }`;
 
-const SMOOTH_V_FRAG = /* glsl */ `
-precision highp float;
-uniform sampler2D tH;
-uniform sampler2D tDepth;
-uniform ivec2 uSize;
-out vec4 fragColor;
-void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
-  float z0 = texelFetch(tDepth, p, 0).r;
-  if (z0 <= 0.0) { fragColor = vec4(0.0); return; }
-  float s = 0.0, c = 0.0;
-  for (int dy = -3; dy <= 3; dy++) {
-    int y = p.y + dy;
-    if (y >= 0 && y < uSize.y) {
-      vec2 sc = texelFetch(tH, ivec2(p.x, y), 0).rg;
-      s += sc.x; c += sc.y;
-    }
-  }
-  fragColor = vec4(c > 0.0 ? s / c : z0, 0.0, 0.0, 0.0);
+const SMOOTH_H_FRAG = bilateralFrag("tDepth", "x");
+const SMOOTH_V_FRAG = bilateralFrag("tH", "y");
+
+const OCT_ENCODE = /* glsl */ `
+vec2 octEncode(vec3 n) {
+  n /= (abs(n.x) + abs(n.y) + abs(n.z));
+  if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+  return n.xy;
+}`;
+
+const OCT_DECODE = /* glsl */ `
+vec3 octDecode(vec2 f) {
+  vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  float t = max(-n.z, 0.0);
+  n.x += n.x >= 0.0 ? -t : t;
+  n.y += n.y >= 0.0 ? -t : t;
+  return normalize(n);
 }`;
 
 const NORM_FRAG = /* glsl */ `
@@ -70,35 +84,43 @@ uniform ivec2 uSize;
 uniform float uFocal;
 uniform mat3 uBasis;
 out vec4 fragColor;
+${OCT_ENCODE}
+float gradAxis(ivec2 p, ivec2 dir, float zp, float lim) {
+  for (int st = 2; st >= 1; st--) {
+    ivec2 pL = p - dir * st, pR = p + dir * st;
+    float zL = (pL.x >= 0 && pL.y >= 0) ? texelFetch(tSmooth, pL, 0).r : 0.0;
+    float zR = (pR.x < uSize.x && pR.y < uSize.y) ? texelFetch(tSmooth, pR, 0).r : 0.0;
+    bool okL = zL > 0.0 && abs(zL - zp) <= lim;
+    bool okR = zR > 0.0 && abs(zR - zp) <= lim;
+    float inv = 1.0 / float(st);
+    if (okL && okR) return (zR - zL) * (0.5 * inv);
+    if (okR) return (zR - zp) * inv;
+    if (okL) return (zp - zL) * inv;
+  }
+  return 0.0;
+}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   float zRaw = texelFetch(tDepth, p, 0).r;
   float zp = texelFetch(tSmooth, p, 0).r;
   if (zRaw <= 0.0 || zp <= 0.0) { fragColor = vec4(0.0, 0.0, 1.0, 0.0); return; }
-  float lim = 0.04 * zp;
-  float zL = p.x >= 2 ? texelFetch(tSmooth, p + ivec2(-2, 0), 0).r : 0.0;
-  float zR = p.x + 2 < uSize.x ? texelFetch(tSmooth, p + ivec2(2, 0), 0).r : 0.0;
-  bool okL = zL > 0.0 && abs(zL - zp) <= lim;
-  bool okR = zR > 0.0 && abs(zR - zp) <= lim;
-  float zx = (okL && okR) ? (zR - zL) * 0.25 : okR ? (zR - zp) * 0.5 : okL ? (zp - zL) * 0.5 : 0.0;
-  float zU = p.y >= 2 ? texelFetch(tSmooth, p + ivec2(0, -2), 0).r : 0.0;
-  float zD = p.y + 2 < uSize.y ? texelFetch(tSmooth, p + ivec2(0, 2), 0).r : 0.0;
-  bool okU = zU > 0.0 && abs(zU - zp) <= lim;
-  bool okD = zD > 0.0 && abs(zD - zp) <= lim;
-  float zy = (okU && okD) ? (zD - zU) * 0.25 : okD ? (zD - zp) * 0.5 : okU ? (zp - zU) * 0.5 : 0.0;
+  float lim = 0.032 * zp;
+  float zx = gradAxis(p, ivec2(1, 0), zp, lim);
+  float zy = gradAxis(p, ivec2(0, 1), zp, lim);
   float u = (float(p.x) + 0.5 - 0.5 * float(uSize.x)) / uFocal;
   float v = (float(p.y) + 0.5 - 0.5 * float(uSize.y)) / uFocal;
   float s = zp / uFocal;
-  vec3 n = vec3(zx, zy, -(s + u * zx + v * zy));
+  vec3 nRaw = vec3(zx, zy, -(s + u * zx + v * zy));
+  // True un-clamped incidence cosine to the capture ray (near 0 on occlusion ramps / curtains).
+  float cosCap = -dot(normalize(vec3(u, v, 1.0)), normalize(nRaw));
+  // Cap rendered normal tilt at ~75 deg (tan <= 3.8) so steeply tilted planes stay aligned.
+  vec3 n = nRaw;
   float tLen = length(n.xy);
-  float maxT = 2.2 * abs(n.z);
+  float maxT = 3.8 * abs(n.z);
   if (tLen > maxT) n.xy *= maxT / tLen;
-  n = normalize(n);
-  vec3 wn = normalize(uBasis * n);
-  // Mild foreshortening boost (capped at ~1.5x) so tilted planes close gaps without blurring texture.
-  float cosCap = max(0.65, -dot(vec3(u, v, 1.0), n) / length(vec3(u, v, 1.0)));
-  float psize = zRaw / (uFocal * cosCap);
-  fragColor = vec4(wn, psize);
+  vec3 wn = normalize(uBasis * normalize(n));
+  float zRatio = clamp(zp / zRaw, 0.97, 1.03);
+  fragColor = vec4(octEncode(wn), zRatio, cosCap);
 }`;
 
 const SPLAT_VERT = /* glsl */ `
@@ -108,40 +130,89 @@ uniform mat4 projectionMatrix;
 uniform sampler2D uNormTex;
 uniform float uScale;
 uniform float uFocalY;
+uniform float uCapFocal;
+uniform vec3 uCapFwd;
+uniform float uMinCos;
 in vec3 position;
 in vec3 color;
 in vec2 aPx;
 out vec3 vColor;
 out vec3 vCenter;
 out vec3 vNormal;
+out vec3 vMaj;
 out float vRadius;
+${OCT_DECODE}
 
 void main() {
-  vec4 pe = modelViewMatrix * vec4(position, 1.0);
+  vec4 np = texelFetch(uNormTex, ivec2(aPx), 0);
+  float cosCap = np.w;
+  if (cosCap < uMinCos) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+  vec3 worldPos = position * np.z;
+  vec4 pe = modelViewMatrix * vec4(worldPos, 1.0);
   float d = -pe.z;
   if (d <= 0.004) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     return;
   }
-  vec4 np = texelFetch(uNormTex, ivec2(aPx), 0);
-  vec3 ne = normalize(mat3(modelViewMatrix) * np.xyz);
+  vec3 wn = octDecode(np.xy);
+  vec3 ne = normalize(mat3(modelViewMatrix) * wn);
   vec3 viewDir = normalize(-pe.xyz);
   if (dot(ne, viewDir) < 0.0) ne = -ne;
-  // Gently ease extreme grazing normals (>80 deg) toward viewDir so edge-on sheets don't alias out.
+  // Gently ease extreme view grazing normals (>81 deg) toward viewDir so edge-on sheets don't alias out.
   float cosV = dot(ne, viewDir);
-  if (cosV < 0.18) {
-    ne = normalize(mix(ne, viewDir, (0.18 - cosV) * 2.0));
+  if (cosV < 0.16) {
+    ne = normalize(mix(ne, viewDir, (0.16 - cosV) * 2.5));
   }
-  float r = np.w * uScale;
-  float rPx = clamp((r * uFocalY) / d, 0.75, 64.0);
-  vRadius = (rPx * d) / uFocalY;
+  // Exact anisotropic EWA surfel footprint: minor axis = capture pixel width (z / f),
+  // major axis stretched by 1 / cos(theta_cap) along capture foreshortening (capped at 3.5x,
+  // tapering back toward isotropic only at extreme grazing angles below cosCap = 0.20).
+  float zCap = max(0.01, dot(worldPos, uCapFwd));
+  float rMin = max((zCap / uCapFocal) * uScale, (0.75 * d) / uFocalY);
+  float stretch = min(1.0 / max(cosCap, 0.285), 3.5);
+  stretch = mix(1.0, stretch, smoothstep(0.12, 0.20, cosCap));
+  float cosEff = 1.0 / stretch;
+  float rMaj = rMin * stretch;
+  vec3 capDir = normalize(pe.xyz - modelViewMatrix[3].xyz);
+  vec3 pTan = capDir - dot(capDir, ne) * ne;
+  float pLen = length(pTan);
+  vec3 tPar = pLen > 1e-4 ? pTan / pLen : normalize(cross(ne, abs(ne.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+  vec3 tPerp = cross(ne, tPar);
+  vec3 e1 = rMaj * tPar;
+  vec3 e2 = rMin * tPerp;
+  float pxD = pe.x / d, pyD = pe.y / d;
+  float hx = (uFocalY / d) * length(vec2(e1.x + pxD * e1.z, e2.x + pxD * e2.z));
+  float hy = (uFocalY / d) * length(vec2(e1.y + pyD * e1.z, e2.y + pyD * e2.z));
+  float rPx = max(hx, hy);
+  if (rPx > 64.0) {
+    rMin *= 64.0 / rPx;
+    rPx = 64.0;
+  }
+  rPx = max(rPx, 0.75);
+  vRadius = rMin;
+  vMaj = pLen > 1e-4 ? tPar * sqrt(max(0.0, 1.0 - cosEff * cosEff)) : vec3(0.0);
   vCenter = pe.xyz;
   vNormal = ne;
   vColor = color;
   gl_Position = projectionMatrix * pe;
   gl_PointSize = 2.0 * rPx + 1.5;
 }`;
+
+const SPLAT_FRAG_HEAD = /* glsl */ `
+precision highp float;
+uniform vec2 uViewport;
+uniform vec2 uProjXY;
+uniform vec2 uProjZ;
+in vec3 vColor;
+in vec3 vCenter;
+in vec3 vNormal;
+in vec3 vMaj;
+in float vRadius;
+out vec4 fragColor;`;
 
 const SPLAT_INTERSECT = /* glsl */ `
   vec2 ndc = (gl_FragCoord.xy / uViewport) * 2.0 - 1.0;
@@ -151,44 +222,22 @@ const SPLAT_INTERSECT = /* glsl */ `
   float t = dot(vCenter, vNormal) / denom;
   if (t <= 0.004) discard;
   vec3 diff = t * ray - vCenter;
-  float r2 = dot(diff, diff) / (vRadius * vRadius);
+  float m = dot(diff, vMaj);
+  float r2 = (dot(diff, diff) - m * m) / (vRadius * vRadius);
   if (r2 > 1.0) discard;`;
 
-const DEPTH_FRAG = /* glsl */ `
-precision highp float;
-uniform vec2 uViewport;
-uniform vec2 uProjXY;
-uniform vec2 uProjZ;
-in vec3 vColor;
-in vec3 vCenter;
-in vec3 vNormal;
-in float vRadius;
-out vec4 fragColor;
-
+const DEPTH_FRAG = `${SPLAT_FRAG_HEAD}
 void main() {
 ${SPLAT_INTERSECT}
-  float eps = max(1.0 * vRadius, 0.003 * t);
-  float tOff = t + eps;
-  float zNdc = (uProjZ.x * (-tOff) + uProjZ.y) / tOff;
-  gl_FragDepth = clamp(0.5 * zNdc + 0.5, 0.0, 1.0);
+  float tOff = t + max(1.4 * vRadius, 0.002 * t);
+  gl_FragDepth = clamp(0.5 * ((uProjZ.x * (-tOff) + uProjZ.y) / tOff) + 0.5, 0.0, 1.0);
   fragColor = vec4(0.0);
 }`;
 
-const ACCUM_FRAG = /* glsl */ `
-precision highp float;
-uniform vec2 uViewport;
-uniform vec2 uProjXY;
-uniform vec2 uProjZ;
-in vec3 vColor;
-in vec3 vCenter;
-in vec3 vNormal;
-in float vRadius;
-out vec4 fragColor;
-
+const ACCUM_FRAG = `${SPLAT_FRAG_HEAD}
 void main() {
 ${SPLAT_INTERSECT}
-  float zNdc = (uProjZ.x * (-t) + uProjZ.y) / t;
-  gl_FragDepth = clamp(0.5 * zNdc + 0.5, 0.0, 1.0);
+  gl_FragDepth = clamp(0.5 * ((uProjZ.x * (-t) + uProjZ.y) / t) + 0.5, 0.0, 1.0);
   // Crisp truncated Gaussian (1.0 at centre, exact 0.0 at r2 = 1.0): keeps texture sharp while
   // smoothly interpolating across inter-pixel gaps.
   float w = (exp(-3.5 * r2) - 0.030197) * 1.031138;
@@ -202,10 +251,20 @@ uniform sampler2D tDepth;
 in vec2 vUv;
 out vec4 fragColor;
 void main() {
-  vec4 acc = texture(tAccum, vUv);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 sz = textureSize(tAccum, 0) - 1;
+  vec4 acc = texelFetch(tAccum, p, 0);
   if (acc.a < 1e-4) discard;
-  gl_FragDepth = texture(tDepth, vUv).r;
-  fragColor = vec4(acc.rgb / acc.a, 1.0);
+  gl_FragDepth = texelFetch(tDepth, p, 0).r;
+  // Anti-alias ONLY true outer silhouettes (touching empty background), keeping all interior
+  // foreground-over-background edges 100% opaque with zero dark halo/crease.
+  float aL = texelFetch(tAccum, max(p - ivec2(1, 0), ivec2(0)), 0).a;
+  float aR = texelFetch(tAccum, min(p + ivec2(1, 0), sz), 0).a;
+  float aD = texelFetch(tAccum, max(p - ivec2(0, 1), ivec2(0)), 0).a;
+  float aU = texelFetch(tAccum, min(p + ivec2(0, 1), sz), 0).a;
+  bool silhouette = min(min(aL, aR), min(aD, aU)) < 0.01;
+  float alpha = silhouette ? smoothstep(0.0, 0.35, acc.a) : 1.0;
+  fragColor = vec4(acc.rgb / acc.a, alpha);
 }`;
 
 export function createSplatRenderer(renderer) {
@@ -244,7 +303,7 @@ export function createSplatRenderer(renderer) {
   });
   const smoothVMat = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
-    uniforms: { tH: { value: null }, tDepth: { value: null }, uSize: { value: new THREE.Vector2() } },
+    uniforms: { tH: { value: null }, uSize: { value: new THREE.Vector2() } },
     vertexShader: QUAD_VERT, fragmentShader: SMOOTH_V_FRAG, depthTest: false, depthWrite: false,
   });
   const normMat = new THREE.RawShaderMaterial({
@@ -262,6 +321,9 @@ export function createSplatRenderer(renderer) {
     uNormTex: { value: null },
     uScale: { value: 1.3 },
     uFocalY: { value: h0 * 0.5 },
+    uCapFocal: { value: 1602 },
+    uCapFwd: { value: new THREE.Vector3(0, 0, -1) },
+    uMinCos: { value: 0.14 },
     uViewport: { value: new THREE.Vector2(w0, h0) },
     uProjXY: { value: new THREE.Vector2(1, 1) },
     uProjZ: { value: new THREE.Vector2(-1, -0.01) },
@@ -309,6 +371,8 @@ export function createSplatRenderer(renderer) {
     fragmentShader: RESOLVE_FRAG,
     depthTest: true,
     depthWrite: true,
+    transparent: true,
+    blending: THREE.NormalBlending,
   });
 
   const clearCol = new THREE.Color(0x000000);
@@ -322,7 +386,7 @@ export function createSplatRenderer(renderer) {
     }
   }
 
-  /** Upload masked depth Z (w x h) and bake smoothed world normals + metric radii on the GPU. */
+  /** Upload masked depth Z (w x h) and bake bilateral-smoothed normals, denoise ratios & cosCap on GPU. */
   function setCloud(geo, { Z, w, h, f, basis: [c0, c1, c2] }) {
     splatPoints.geometry = geo;
     if (!rtNorm || rtNorm.width !== w || rtNorm.height !== h) {
@@ -339,7 +403,7 @@ export function createSplatRenderer(renderer) {
     depthTex.needsUpdate = true;
 
     const rtH = new THREE.WebGLRenderTarget(w, h, {
-      type: THREE.FloatType, format: THREE.RGFormat,
+      type: THREE.FloatType, format: THREE.RedFormat,
       minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
       depthBuffer: false, stencilBuffer: false,
     });
@@ -360,7 +424,6 @@ export function createSplatRenderer(renderer) {
     renderer.render(quadScene, quadCam);
 
     smoothVMat.uniforms.tH.value = rtH.texture;
-    smoothVMat.uniforms.tDepth.value = depthTex;
     smoothVMat.uniforms.uSize.value.set(w, h);
     quadMesh.material = smoothVMat;
     renderer.setRenderTarget(rtV);
@@ -386,6 +449,8 @@ export function createSplatRenderer(renderer) {
     rtH.dispose();
     rtV.dispose();
     sharedUniforms.uNormTex.value = rtNorm.texture;
+    sharedUniforms.uCapFocal.value = f;
+    sharedUniforms.uCapFwd.value.set(c2[0], c2[1], c2[2]);
   }
 
   return {
@@ -412,7 +477,7 @@ export function createSplatRenderer(renderer) {
       splatPoints.material = accumMat;
       renderer.render(splatScene, camera);
 
-      // Pass 3: normalize onto main canvas + write splat depth, then overlay scene helpers.
+      // Pass 3: normalize onto main canvas with silhouette AA + write splat depth, then scene helpers.
       renderer.setRenderTarget(null);
       renderer.setClearColor(scene.background ?? clearCol, 1);
       renderer.clear(true, true, false);

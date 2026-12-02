@@ -248,12 +248,14 @@ function build() {
   $("s-range").textContent = sorted.length ? `${(q(0.02) * 100).toFixed(0)}–${(q(0.98) * 100).toFixed(0)} cm` : "–";
 
   // Horizontal grid at the lowest dense level (the table when levelled), and the phone itself.
-  const ys = sample((i) => pos[i * 3 + 1]);
+  const xs = sample((i) => pos[i * 3]), ys = sample((i) => pos[i * 3 + 1]), zsW = sample((i) => pos[i * 3 + 2]);
+  const med = (a) => a[a.length >> 1] ?? 0;
   const floor = ys[Math.floor(0.03 * (ys.length - 1))] ?? -0.3;
+  const cx = med(xs), cy = med(ys), cz = med(zsW);
   disposeObj(grid);
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   grid = new THREE.GridHelper(2, 40, dark ? 0x3a3f2a : 0xb9b3cc, dark ? 0x22252b : 0xdcd9e4);
-  grid.position.y = floor;
+  grid.position.set(cx, floor, cz);
   scene.add(grid);
   disposeObj(phoneGizmo);
   phoneGizmo = frustum(T, f, r.w, r.h);
@@ -261,9 +263,9 @@ function build() {
 
   if (!capture.framed) {
     framedOnce = true;
-    const c = new THREE.Box3().setFromBufferAttribute(g.getAttribute("position")).getCenter(new THREE.Vector3());
-    controls.target.copy(c);
-    camera.position.set(0.3, 0.22, 0.05); // just beside and above the phone, so depth reads
+    const dist = Math.max(0.28, Math.hypot(cx, cy, cz));
+    controls.target.set(cx, cy, cz);
+    camera.position.set(dist * 0.45, dist * 0.30, dist * 0.10); // beside and above the phone, so depth reads
     capture.framed = true;
   }
 }
