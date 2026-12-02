@@ -803,9 +803,10 @@ document.addEventListener("visibilitychange", () => {
 sweepBtn.onclick = () => {
   if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
-  // Far-to-near (1.6 -> 0.12 m): Pixel 9 VCM parks at far in ~250 ms (vs ~460 ms at macro)
-  // and delivers slightly lower plane error (lag_down vs lag_up).
-  const params = { n: 60, lo: 1.6, hi: 0.12, settle: 0, skip: 0, raw: false };
+  // Far-to-near (1.6 -> 0.12 m, n=40 -> 0.20 D/step vs ~0.30 D/px Pixel 9 optical CoC):
+  // parks at far in ~250 ms (vs ~460 ms at macro), cuts capture from ~2.8 s to ~1.8 s (-36%),
+  // and matches/improves macro oracle & plane accuracy (lag_down vs lag_up).
+  const params = { n: 40, lo: 1.6, hi: 0.12, settle: 0, skip: 0, raw: false };
   if (pairedWire?.open) {
     const wire = pairedWire;
     const raw = pairedWantRaw;
