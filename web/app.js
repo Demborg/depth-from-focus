@@ -86,6 +86,7 @@ async function start({ width = 1920, height = 1080 } = {}) {
     log(`camera started ${info.settings.width}x${info.settings.height} @ ${info.settings.frameRate ?? "?"}fps (exp=${((info.settings.exposureTime ?? 0) / 10).toFixed(1)}ms, iso=${info.settings.iso})`);
     fitStage();
     syncSweepBtn();
+    localDepth.warm();
     status("ready");
     lastDebugText = JSON.stringify({
       stage: "start", res: `${info.settings.width}x${info.settings.height}`,
@@ -249,7 +250,9 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   sink ??= raw ? serverSink(id) : null;
   view3d.hide();
   const fast = !raw && settle === 0 && skip === 0;
+  const skipLead = fast && !onPoints;
   const maxTail = (!raw && settle === 0) ? 14 : 0;
+  const maxAlloc = skipLead ? n + 4 : n + maxTail;
   const s0 = state.track.getSettings();
   let vW = video.videoWidth || s0.width, vH = video.videoHeight || s0.height;
   // Live CPU highlight does a GPU->CPU readback; skip it during fast sweeps (and when paired)
@@ -257,41 +260,58 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
   const highlight = (!fast && (raw || !onPoints) && document.getElementById("hl")) ? makeHighlighter(document.getElementById("hl")) : null;
   sweeping = true;
   syncSweepBtn();
-  let imuRec = null, local = null, metaObj = null;
+  let imuRec = null, local = null, metaObj = null, finishP = null;
   try {
     const canvas = raw ? new OffscreenCanvas(vW, vH) : null;
     const frames = [];
     const uploads = [];
     const t0 = performance.now();
     imuRec = raw ? recordImu(t0) : null;
-    local = localDepth.begin(n + maxTail, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
+    local = localDepth.begin(maxAlloc, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
     // Park at lo and lock exposure + white balance (capping shutter to <= 30 ms in dim light
     // so the sensor stays locked at a rock-solid 30 fps with zero mid-sweep AE/FPS shifts).
+    // Pixel 9 VCM settles in ~236 ms relaxing toward far (<= 1.5 D) vs ~460 ms pulling to macro;
+    // overlap lockAuto() with the park settle rather than stacking a fixed sleep on top.
+    const tPark0 = performance.now();
     await setFocus(lo);
     const locked = lock ? await lockAuto({ maxExpMs: fast ? 30 : 0 }) : null;
-    await sleep(450);
+    const startD = 1 / lo, curD = s0.focusDistance > 0 ? 1 / s0.focusDistance : null;
+    const targetParkMs = startD <= 1.5
+      ? 260
+      : Math.round(Math.min(460, Math.max(250, 200 + Math.abs((curD ?? 1) - startD) * 40)));
+    const remPark = targetParkMs - (performance.now() - tPark0);
+    if (remPark > 0) await sleep(remPark);
+    const parkWallMs = Math.round(performance.now() - tPark0);
     const reqAt = (idx) => {
       const u = Math.min(idx, n - 1) / Math.max(1, n - 1);
       return spacing === "diopter" ? 1 / (1 / lo + (1 / hi - 1 / lo) * u) : lo + (hi - lo) * u;
     };
     const tSweep0 = performance.now();
+    const tRamp0 = tSweep0 - t0;
     const startFocus = (idx) => {
       const req = reqAt(idx), ta = performance.now();
       const p = setFocus(req).then(() => ({ req, ta, tb: performance.now() }));
       return { req, ta, p };
     };
-    let tLastReq = 0;
-    let pendingFocus = startFocus(0);
-    for (let i = 0; i < n + maxTail; i++) {
-      const isTail = i >= n;
-      if (isTail && performance.now() - tLastReq >= PIXEL9_GRAB_LAG_MS + 50) break;
+    const focusCmds = fast ? [{ t_req_ms: Math.max(0, tRamp0 - 33.3), focus_requested: lo, t_apply_ms: 0 }] : null;
+    let tLastReq = 0, skippedLead = 0;
+    // In fast mode the lens is already parked at lo, so start the ramp at step 1 instead of
+    // spending a frame re-requesting lo.
+    const firstCmd = fast && n > 1 ? 1 : 0;
+    let pendingFocus = startFocus(firstCmd);
+    const totalSteps = (n - firstCmd) + maxTail;
+    for (let step = 0; step < totalSteps; step++) {
+      const cmdIdx = firstCmd + step;
+      const isTail = cmdIdx >= n;
+      if (isTail && tLastReq > 0 && frames.length > 0 && performance.now() - tLastReq >= PIXEL9_GRAB_LAG_MS + 20) break;
       // In fast continuous mode, arm requestVideoFrameCallback BEFORE awaiting pendingFocus.p so
       // an occasional >33 ms applyConstraints spike never misses the next 30 fps frame boundary.
       const fastFrameP = fast ? nextFrame().then((meta) => ({ meta, tGrab: performance.now() - t0 })) : null;
       let req, ta, tb;
       if (!isTail) {
         ({ req, ta, tb } = await pendingFocus.p);
-        if (i === n - 1) tLastReq = ta;
+        focusCmds?.push({ t_req_ms: ta - t0, focus_requested: req, t_apply_ms: tb - ta });
+        if (cmdIdx === n - 1) tLastReq = ta;
       } else {
         req = hi; ta = tb = performance.now();
       }
@@ -305,6 +325,18 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         // jitter never leaks into lens-lag relabelling.
         tGrab = performance.now() - t0;
       }
+      // Kick off the next focus step immediately so applyConstraints (~9-12 ms) overlaps
+      // createImageBitmap and worker GPU push.
+      if (cmdIdx + 1 < n) pendingFocus = startFocus(cmdIdx + 1);
+      // Skip duplicate frames arriving while the lens is still parked at lo (inside the 245 ms
+      // Camera2+VCM lag window), keeping one clean anchor frame right before the ramp moves.
+      if (skipLead && !isTail && tGrab - PIXEL9_GRAB_LAG_MS < tRamp0 - 67) {
+        skippedLead++;
+        onProgress?.(Math.min(cmdIdx + 1, n), n);
+        status(`sweeping ${Math.min(100, Math.round(((cmdIdx + 1) / n) * 100))}%`);
+        continue;
+      }
+      if (frames.length >= maxAlloc) break;
       let blob = null, frameObj = null;
       if (raw) {
         blob = await grab(canvas, quality);
@@ -316,18 +348,16 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         // and stalls frame i=4 by 100-132 ms). The worker still uses importExternalTexture.
         frameObj = await createImageBitmap(video);
       }
-      // Kick off the next focus step immediately so applyConstraints (~9-12 ms) overlaps the
-      // 33 ms camera frame interval and worker GPU push.
-      if (i + 1 < n) pendingFocus = startFocus(i + 1);
-      if (!raw && highlight && (i % 6) === 0) highlight.frame(frameObj);
+      const fi = frames.length;
+      if (!raw && highlight && (fi % 6) === 0) highlight.frame(frameObj);
       const st = state.track.getSettings();
       const f = {
-        file: `${String(i).padStart(3, "0")}.jpg`,
+        file: `${String(fi).padStart(3, "0")}.jpg`,
         focus_requested: req,
         focus_reported: st.focusDistance,
         t_req_ms: ta - t0,
         t_grab_ms: tGrab,
-        orientation: i === 0 ? orientation.snapshot() : undefined,
+        orientation: fi === 0 ? orientation.snapshot() : undefined,
         t_apply_ms: tb - ta,
         t_ms: performance.now() - t0,
         media_time: meta?.mediaTime,
@@ -335,11 +365,12 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         expected_display_ts: meta?.expectedDisplayTime,
       };
       frames.push(f);
-      if (raw && sink) uploads.push(sink.frame(i, blob, f));
-      local.frame(i, frameObj, f);
-      onProgress?.(Math.min(i + 1, n), n);
-      status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round(((i + 1) / n) * 100))}%`);
-      if (!fast) log(`frame ${i + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
+      if (raw && sink) uploads.push(sink.frame(fi, blob, f));
+      local.frame(fi, frameObj, f);
+      onProgress?.(Math.min(cmdIdx + 1, n), n);
+      status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round(((cmdIdx + 1) / n) * 100))}%`);
+      if (!fast) log(`frame ${fi + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
+      if (isTail && tLastReq > 0 && tGrab - (tLastReq - t0) >= PIXEL9_GRAB_LAG_MS + 20) break;
     }
     const sweepWallMs = performance.now() - tSweep0;
     const imu = imuRec ? imuRec.stop() : null;
@@ -353,11 +384,11 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     }
     const dm = statsMs(dtMedia), dg = statsMs(dtGrab);
     const drops = dtMedia.filter((v) => v > 42).length;
-    const applySt = statsMs(frames.map((x) => x.t_apply_ms).filter((v) => v > 0));
+    const applySt = statsMs((focusCmds ?? frames).map((x) => x.t_apply_ms).filter((v) => v > 0));
     const perf = {
       sweepFps: dm.med > 0 ? +(1000 / dm.med).toFixed(1) : 0,
       dtMedia: dm, dtGrab: dg, drops,
-      frames: frames.length,
+      frames: frames.length, skippedLead, parkMs: parkWallMs,
       applyMs: applySt,
       sweepMs: Math.round(sweepWallMs),
       expMs: `${((locked?._origExp ?? 0) / 10).toFixed(1)}->${((locked?.exposureTime ?? 0) / 10).toFixed(1)}`,
@@ -366,23 +397,30 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     metaObj = {
       id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, raw, fast },
       t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames,
+      ...(focusCmds ? { focus_cmds: focusCmds } : {}),
       perf,
       orientation: frames[0]?.orientation ?? orientation.snapshot(),
       ...(imu ? { imu } : {}),
     };
     if (raw && sink) await sink.meta(metaObj);
-    log(`sweep ${perf.sweepFps}fps (dt=${dm.med}/${dm.min}/${dm.max}ms, drops=${drops}) n=${perf.frames} apply=${applySt.med}ms exp=${perf.expMs}ms iso=${perf.iso} sweep=${perf.sweepMs}ms`);
+    // Start WebGPU finish immediately before releasing/unlocking the camera so Mali doesn't wait
+    // on sequential Camera2 applyConstraints calls.
+    finishP = local.finish(metaObj);
+    log(`sweep ${perf.sweepFps}fps (dt=${dm.med}/${dm.min}/${dm.max}ms, drops=${drops}) n=${perf.frames} skip=${skippedLead} park=${parkWallMs}ms apply=${applySt.med}ms exp=${perf.expMs}ms iso=${perf.iso} sweep=${perf.sweepMs}ms`);
   } finally {
     imuRec?.stop();
     highlight?.done();
     sweeping = false;
-    await unlockAuto();
+    // Standalone mode stops the camera immediately so ISP/DMA & battery are freed while Mali
+    // runs finish(); paired mode (or aborted sweeps) restores continuous AF/AE asynchronously.
+    if (finishP && !pairing && !pairedWire) stopCamera();
+    else unlockAuto();
     syncSweepBtn();
   }
   status("computing depth…");
   computing = true;
   syncSweepBtn();
-  local.finish(metaObj)
+  finishP
     .then(async (r) => {
       if (metaObj.perf) {
         metaObj.perf.gpu = {
@@ -424,6 +462,12 @@ const localDepth = (() => {
     return worker;
   };
   return {
+    warm() {
+      if (worker) return;
+      const w = get();
+      seq++;
+      w.postMessage({ type: "begin", opts: {} });
+    },
     begin(frames = 40, { onPoints = null, early = false, lag = true, width = 0, height = 0 } = {}) {
       const w = get();
       rejectPending?.(new Error("superseded by new sweep"));
@@ -754,7 +798,9 @@ document.addEventListener("visibilitychange", () => {
 sweepBtn.onclick = () => {
   if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
-  const params = { n: 60, lo: 0.12, hi: 1.6, settle: 0, skip: 0, raw: false };
+  // Far-to-near (1.6 -> 0.12 m): Pixel 9 VCM parks at far in ~250 ms (vs ~460 ms at macro)
+  // and delivers slightly lower plane error (lag_down vs lag_up).
+  const params = { n: 60, lo: 1.6, hi: 0.12, settle: 0, skip: 0, raw: false };
   if (pairedWire?.open) {
     const wire = pairedWire;
     const raw = pairedWantRaw;
