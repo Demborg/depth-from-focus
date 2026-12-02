@@ -405,7 +405,7 @@ link.addEventListener("wire", (e) => {
       const raw = m.raw ?? !phoneFastDepth;
       incomingAif = null;
       if (raw) {
-        pending = newIngest({ lag: m.params?.settle === 0, orientation: phoneOrientation, frames: m.params?.n ?? 60 });
+        pending = newIngest({ lag: m.params?.settle === 0, orientation: phoneOrientation, frames: m.params?.n ?? 40 });
         saving = SAVE ? { id: m.id, uploads: [] } : null;
       } else {
         pending = null;
@@ -462,7 +462,7 @@ link.addEventListener("wire", (e) => {
       }
     }
     if (m.type === "frame") {
-      pending ??= newIngest({ lag: true, orientation: phoneOrientation, frames: 60 });
+      pending ??= newIngest({ lag: true, orientation: phoneOrientation, frames: 40 });
       pending.add(m.i, m.file, m.meta);
       save(`frame?stack=${saving?.id}&i=${m.i}`, m.file, "image/jpeg");
     }
@@ -494,8 +494,9 @@ link.addEventListener("wire", (e) => {
 
 $("b-sweep").addEventListener("click", () => {
   if (!link.wire) return;
-  const lo = +$("r-near").value / 100, hi = +$("r-far").value / 100;
-  const n = lo < 0.2 ? 60 : 40;
+  const near = +$("r-near").value / 100, far = +$("r-far").value / 100;
+  // Sweep far -> near (lo > hi): 2x faster lens park and cleaner plane accuracy, n=40 frames.
+  const lo = Math.max(near, far), hi = Math.min(near, far), n = 40;
   const raw = wantRaw || !phoneFastDepth;
   const id = new Date().toISOString().replace(/[:.]/g, "-");
   incomingAif = null;
