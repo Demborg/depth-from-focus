@@ -61,6 +61,10 @@ onmessage = ({ data: m }) => {
     session = null; metas = [];
     const { colours } = r;
     delete r.colours;
-    postMessage({ type: "result", seq, result: r, colours }, [r.diopter.buffer, r.conf.buffer, colours.buffer]);
+    const xfer = [r.diopter.buffer, r.conf.buffer, colours.buffer];
+    if (r.diopter2) xfer.push(r.diopter2.buffer, r.conf2.buffer);
+    if (r.colours2) xfer.push(r.colours2.buffer);
+    if (r.bgColours) xfer.push(r.bgColours.buffer);
+    postMessage({ type: "result", seq, result: r, colours }, xfer);
   });
 };

@@ -235,7 +235,30 @@ struct U { w: u32, h: u32, W: u32, H: u32, vw: u32, vh: u32, k: u32, B: u32, vSh
   let fy = CY + tr.y * dx + tr.x * dy + tr.w * 4.0;
   let uv = vec2f((fx + 0.5) / f32(u.W), (fy + 0.5) / f32(u.H));
   let c = ${SRC_SAMPLE(ext, "uv")};
-  aif[p] = vec2f(f, bitcast<f32>(pack4x8unorm(c)));
+  aif[p] = vec2f(f, bitcast<f32>(pack4x8unorm(vec4f(c.rgb, f32(min(u.k, 255u)) / 255.0))));
+}`,
+    },
+    // Half-res warped RGB keyframe (1 per 4-frame vol4 layer, lane 0): enables exact layer-2 RGB
+    // lookup in peak() after spatial aggregation (+31 MB @ 60f, 15 dispatches).
+    ["storeRgb" + sfx]: {
+      layout: [srcT, "samp", "ro", "st-rgba8", "uni"],
+      code: /* wgsl */ `
+@group(0) @binding(0) ${SRC_DECL(ext)}
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<storage, read> xform: array<vec4f>;
+@group(0) @binding(3) var rgbOut: texture_storage_2d<rgba8unorm, write>;
+struct U { vw: u32, vh: u32, W: u32, H: u32, k: u32, Bv: u32 }
+@group(0) @binding(4) var<uniform> u: U;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= u.vw || id.y >= u.vh) { return; }
+  let tr = xform[u.k];
+  let Bv = f32(u.Bv); let CX = (f32(u.W) - 1.0) * 0.5; let CY = (f32(u.H) - 1.0) * 0.5;
+  let dx = (f32(id.x) + 0.5) * Bv - 0.5 - CX;
+  let dy = (f32(id.y) + 0.5) * Bv - 0.5 - CY;
+  let fx = CX + tr.x * dx - tr.y * dy + tr.z * 4.0;
+  let fy = CY + tr.y * dx + tr.x * dy + tr.w * 4.0;
+  let uv = vec2f((fx + 0.5) / f32(u.W), (fy + 0.5) / f32(u.H));
+  textureStore(rgbOut, vec2i(i32(id.x), i32(id.y)), ${SRC_SAMPLE(ext, "uv")});
 }`,
     },
   };
@@ -622,21 +645,180 @@ var<workgroup> wts: array<f32, 25>;
   textureStore(vol4, vec2i(i32(gx), i32(gy)), u.l, acc / wsum);
 }`,
   },
-  // Full-res peak over half-res rgba16float volume via hardware bilinear filtering (1 fetch per 4
-  // slices), exact 4-DOF OOB fast-path (inner AABB skips 95% of pixels), FWHM centroid, fieldCurve.
-  peak: {
-    layout: ["tex-a", "samp", "ro", "ro", "ro", "rw", "rw", "uni"],
+  // Half-res secondary peak extraction over rgba16float vol4 (reuses aggTmp for 0 extra VRAM):
+  // masks peak-1 FWHM + valley basin, ranks separated (>= 0.5 D) local maxima by prominence,
+  // prefers behind-primary (farther) surface, and refines k2 via parabolic interpolation.
+  peak2: {
+    layout: ["tex-a", "ro", "ro", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var vol: texture_2d_array<f32>;
-@group(0) @binding(1) var samp: sampler;
-@group(0) @binding(2) var<storage, read> nrmV: array<vec4f>;
-@group(0) @binding(3) var<storage, read> labels: array<f32>;
-@group(0) @binding(4) var<storage, read> xform: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> dio: array<f32>;
-@group(0) @binding(6) var<storage, read_write> conf: array<f32>;
+@group(0) @binding(1) var<storage, read> nrmV: array<vec4f>;
+@group(0) @binding(2) var<storage, read> labels: array<f32>;
+@group(0) @binding(3) var<storage, read_write> l2Half: array<vec4f>;
+struct U { vw: u32, vh: u32, n: u32, pad: u32 }
+@group(0) @binding(4) var<uniform> u: U;
+fn L4(pt: vec2u, l: u32) -> vec4f { return max(textureLoad(vol, pt, l, 0), vec4f(0.0)); }
+fn L1(pt: vec2u, k: u32) -> f32 { return max(textureLoad(vol, pt, k >> 2u, 0)[k & 3u], 0.0); }
+fn dd(k: u32) -> f32 {
+  let l = select(0u, k - 1u, k > 0u);
+  let r = min(k + 1u, u.n - 1u);
+  return max(0.5 * abs(labels[r] - labels[l]), 1e-4);
+}
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= u.vw || id.y >= u.vh) { return; }
+  let p = id.y * u.vw + id.x;
+  let pt = vec2u(id.x, id.y);
+  let rawRange = nrmV[p].w;
+  if (u.n < 5u || rawRange < 0.022) { l2Half[p] = vec4f(0.0); return; }
+  var best = -3.4e38; var vmin = 3.4e38; var vsum = 0.0; var wsum = 0.0; var k = 0u;
+  let n4 = (u.n + 3u) >> 2u;
+  for (var j4 = 0u; j4 < n4; j4++) {
+    let v = L4(pt, j4);
+    let base = j4 * 4u;
+    let w0 = dd(base); vsum += v.x * w0; wsum += w0;
+    if (v.x > best) { best = v.x; k = base; } vmin = min(vmin, v.x);
+    if (base + 1u < u.n) { let w1 = dd(base + 1u); vsum += v.y * w1; wsum += w1; if (v.y > best) { best = v.y; k = base + 1u; } vmin = min(vmin, v.y); }
+    if (base + 2u < u.n) { let w2 = dd(base + 2u); vsum += v.z * w2; wsum += w2; if (v.z > best) { best = v.z; k = base + 2u; } vmin = min(vmin, v.z); }
+    if (base + 3u < u.n) { let w3 = dd(base + 3u); vsum += v.w * w3; wsum += w3; if (v.w > best) { best = v.w; k = base + 3u; } vmin = min(vmin, v.w); }
+  }
+  let d0 = labels[0u]; let dN = labels[u.n - 1u];
+  let v0 = L1(pt, 0u); let vN = L1(pt, u.n - 1u);
+  let nearFirst = d0 > dN;
+  let th0 = select(0.98, 0.90, nearFirst);
+  let thN = select(0.90, 0.98, nearFirst);
+  let atStop = k == 0u || k == u.n - 1u
+            || abs(labels[k] - d0) < 1e-4 || abs(labels[k] - dN) < 1e-4
+            || best <= 0.0 || v0 >= th0 * best || vN >= thN * best;
+  let aggConf1 = best / max(vsum / max(wsum, 1e-9), 1e-9);
+  if (atStop || aggConf1 < 1.65) { l2Half[p] = vec4f(0.0); return; }
+
+  let d = labels[k];
+  let th = vmin + 0.50 * (best - vmin);
+  let vkC = L1(pt, k); let vkL = L1(pt, k - 1u); let vkR = L1(pt, k + 1u);
+  let sK1 = 0.25 * vkL + 0.5 * vkC + 0.25 * vkR;
+
+  var kF = 0u; var vF = 0.0; var valF = 0.0; var scF = 0.0; var sLF = 0.0; var sRF = 0.0;
+  var kN = 0u; var vN2 = 0.0; var valN = 0.0; var scN = 0.0; var sLN = 0.0; var sRN = 0.0;
+
+  if (k + 2u < u.n) {
+    var curL = (k + 1u) >> 2u; var curVec = L4(pt, curL);
+    var vPrev = vkC; var vCur = vkR;
+    var sPrev2 = sK1; var sPrev = sK1;
+    var inBasin = true; var vMin = sK1;
+    for (var j = k + 1u; j < u.n; j++) {
+      let ni = min(j + 1u, u.n - 1u);
+      let nl = ni >> 2u;
+      if (nl != curL) { curL = nl; curVec = L4(pt, curL); }
+      let vNext = curVec[ni & 3u];
+      let sCur = 0.25 * vPrev + 0.5 * vCur + 0.25 * vNext;
+      if (j == k + 1u) {
+        if (sCur <= th && sCur > sK1) { inBasin = false; }
+        vMin = min(vMin, sCur); sPrev = sCur;
+      } else {
+        if (!inBasin && sPrev >= sPrev2 && sPrev >= sCur) {
+          let cand = j - 1u; let dc = labels[cand];
+          if (abs(dc - d) >= 0.5) {
+            let sc = sPrev - vMin;
+            if (dc < d) { if (sc > scF) { scF = sc; kF = cand; vF = sPrev; valF = vMin; sLF = sPrev2; sRF = sCur; } }
+            else { if (sc > scN) { scN = sc; kN = cand; vN2 = sPrev; valN = vMin; sLN = sPrev2; sRN = sCur; } }
+          }
+        }
+        if (inBasin && sCur <= th && sCur > sPrev) { inBasin = false; }
+        vMin = min(vMin, sCur); sPrev2 = sPrev; sPrev = sCur;
+      }
+      vPrev = vCur; vCur = vNext;
+    }
+  }
+  if (k >= 2u) {
+    var curL = (k - 1u) >> 2u; var curVec = L4(pt, curL);
+    var vPrev = vkC; var vCur = vkL;
+    var sPrev2 = sK1; var sPrev = sK1;
+    var inBasin = true; var vMin = sK1;
+    for (var j = k - 1u; ; j--) {
+      let ni = select(0u, j - 1u, j > 0u);
+      let nl = ni >> 2u;
+      if (nl != curL) { curL = nl; curVec = L4(pt, curL); }
+      let vNext = curVec[ni & 3u];
+      let sCur = 0.25 * vPrev + 0.5 * vCur + 0.25 * vNext;
+      if (j == k - 1u) {
+        if (sCur <= th && sCur > sK1) { inBasin = false; }
+        vMin = min(vMin, sCur); sPrev = sCur;
+      } else {
+        if (!inBasin && sPrev >= sPrev2 && sPrev >= sCur) {
+          let cand = j + 1u; let dc = labels[cand];
+          if (abs(dc - d) >= 0.5) {
+            let sc = sPrev - vMin;
+            if (dc < d) { if (sc > scF) { scF = sc; kF = cand; vF = sPrev; valF = vMin; sLF = sCur; sRF = sPrev2; } }
+            else { if (sc > scN) { scN = sc; kN = cand; vN2 = sPrev; valN = vMin; sLN = sCur; sRN = sPrev2; } }
+          }
+        }
+        if (inBasin && sCur <= th && sCur > sPrev) { inBasin = false; }
+        vMin = min(vMin, sCur); sPrev2 = sPrev; sPrev = sCur;
+      }
+      vPrev = vCur; vCur = vNext;
+      if (j == 0u) { break; }
+    }
+  }
+
+  let invS = 1.0 / max(sK1 - vmin, 1e-9);
+  var useF = false;
+  if (kF > 0u) {
+    let rF = (vF - vmin) * invS;
+    let pF = (vF - valF) / max(vF - vmin, 1e-9);
+    let stF = abs(labels[kF] - d0) < 1e-4 || abs(labels[kF] - dN) < 1e-4
+            || select(vN >= 0.90 * vF, v0 >= 0.90 * vF, kF < k);
+    useF = !stF && rF >= 0.12 && pF >= 0.18 && (rawRange * rF) >= 0.005;
+  }
+  var useN = false;
+  if (!useF && kN > 0u) {
+    let rN = (vN2 - vmin) * invS;
+    let pN = (vN2 - valN) / max(vN2 - vmin, 1e-9);
+    let stN = abs(labels[kN] - d0) < 1e-4 || abs(labels[kN] - dN) < 1e-4
+            || select(vN >= 0.90 * vN2, v0 >= 0.90 * vN2, kN < k);
+    useN = !stN && rN >= 0.15 && pN >= 0.25 && (rawRange * rN) >= 0.007;
+  }
+  if (!useF && !useN) { l2Half[p] = vec4f(0.0); return; }
+  let k2 = select(kN, kF, useF);
+  let v2 = select(vN2, vF, useF);
+  let val2 = select(valN, valF, useF);
+  let sL2 = select(sLN, sLF, useF);
+  let sR2 = select(sRN, sRF, useF);
+  let pDen = sL2 - 2.0 * v2 + sR2;
+  let delta = select(0.0, clamp(0.5 * (sL2 - sR2) / pDen, -0.5, 0.5), pDen < -1e-7);
+  let k2f = f32(k2) + delta;
+  let d2Raw = select(
+    mix(labels[k2], labels[k2 - 1u], -delta),
+    mix(labels[k2], labels[k2 + 1u], delta),
+    delta >= 0.0
+  );
+  let conf2 = min(10.0, 1.25 * (v2 / max(val2, 1e-6)));
+  l2Half[p] = vec4f(d2Raw, conf2, k2f, 0.0);
+}`,
+  },
+  // Full-res primary peak + hardware-bilinear layer-2 RGB sampling & needle-pollution cleanup.
+  peak: {
+    layout: ["tex-a", "tex-a", "samp", "ro", "ro", "ro", "ro", "ro", "rw", "rw", "rw", "uni"],
+    code: /* wgsl */ `
+@group(0) @binding(0) var vol: texture_2d_array<f32>;
+@group(0) @binding(1) var rgbVol: texture_2d_array<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var<storage, read> nrmV: array<vec4f>;
+@group(0) @binding(4) var<storage, read> labels: array<f32>;
+@group(0) @binding(5) var<storage, read> xform: array<vec4f>;
+@group(0) @binding(6) var<storage, read> aif: array<vec2f>;
+@group(0) @binding(7) var<storage, read> l2Half: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> dio: array<f32>;
+@group(0) @binding(9) var<storage, read_write> conf: array<f32>;
+@group(0) @binding(10) var<storage, read_write> layer2: array<vec2u>;
 struct U { w: u32, h: u32, vw: u32, vh: u32, n: u32, qscale: f32, rim: f32, invW: f32, invH: f32 }
-@group(0) @binding(7) var<uniform> u: U;
+@group(0) @binding(11) var<uniform> u: U;
 fn V(uv: vec2f, k: u32) -> f32 { return textureSampleLevel(vol, samp, uv, k >> 2u, 0.0)[k & 3u]; }
+fn sampleRgb(uv: vec2f, kf: f32, n4: u32) -> vec3f {
+  let lf = clamp(kf * 0.25, 0.0, f32(n4 - 1u));
+  let l0 = u32(floor(lf));
+  let l1 = min(l0 + 1u, n4 - 1u);
+  return mix(textureSampleLevel(rgbVol, samp, uv, l0, 0.0).rgb, textureSampleLevel(rgbVol, samp, uv, l1, 0.0).rgb, lf - f32(l0));
+}
 ${FIELD_CURVATURE}
 ${FWHM_CENTROID((j) => `V(p0, ${j})`)}
 var<workgroup> safeBox: vec4f;
@@ -703,6 +885,36 @@ var<workgroup> safeBox: vec4f;
   let cGated = c * clamp((rawSpan - 0.004) / 0.008, 0.0, 1.0);
   dio[p] = fieldCurve(d, id.x, id.y, u.w, u.h);
   conf[p] = select(cGated, 0.0, oob || atStop);
+
+  // Combine half-res secondary peak with full-res rgbVol lookup & raw-AIF foreground-pollution check.
+  var outL2 = vec2u(0u, 0u);
+  if (!oob && !atStop) {
+    let vx = u32(clamp(floor((fx + 0.5) * f32(u.vw) * u.invW), 0.0, f32(u.vw - 1u)));
+    let vy = u32(clamp(floor((fy + 0.5) * f32(u.vh) * u.invH), 0.0, f32(u.vh - 1u)));
+    let l2 = l2Half[vy * u.vw + vx];
+    let kAif = min((bitcast<u32>(aif[p].y) >> 24u), u.n - 1u);
+    let aifPolluted = labels[kAif] > d + 0.5;
+    if (l2.x > 0.0 && abs(l2.x - d) >= 0.5) {
+      let d2 = fieldCurve(l2.x, id.x, id.y, u.w, u.h);
+      let u0 = pack2x16float(vec2f(d2, l2.y));
+      if (l2.x < d) {
+        // Layer 2 is behind primary (see-through): sample background RGB at k2f (alpha=0).
+        outL2 = vec2u(u0, pack4x8unorm(vec4f(sampleRgb(uv, l2.z, n4), 0.0)));
+      } else if (aifPolluted) {
+        // Primary is background, layer 2 is in-front needle, and raw AIF already holds the needle:
+        // store clean background RGB at k1 in layer2.y with alpha=1 flag.
+        outL2 = vec2u(u0, pack4x8unorm(vec4f(sampleRgb(uv, f32(k), n4), 1.0)));
+      } else {
+        // Primary is background and AIF is clean background: store layer-2 foreground RGB at k2f.
+        outL2 = vec2u(u0, pack4x8unorm(vec4f(sampleRgb(uv, l2.z, n4), 0.0)));
+      }
+    } else if (aifPolluted) {
+      // Unimodal background pixel whose raw-SML AIF was polluted by a thin foreground needle tip:
+      // keep layer2 depth/conf = 0 (zero flat-stack FP) while supplying clean k1 RGB for bg view.
+      outL2 = vec2u(0u, pack4x8unorm(vec4f(sampleRgb(uv, f32(k), n4), 1.0)));
+    }
+  }
+  layer2[p] = outL2;
 }`,
   },
   // Pack 4-byte RGBA words from aif into a tightly packed 3-byte RGB stream on GPU.
@@ -732,6 +944,7 @@ const LAYOUT = {
   "tex-a": { texture: { sampleType: "float", viewDimension: "2d-array" } },
   "tex-ext": { externalTexture: {} },
   samp: { sampler: { type: "filtering" } },
+  "st-rgba8": { storageTexture: { access: "write-only", format: "rgba8unorm" } },
   "st-rgba16f": { storageTexture: { access: "write-only", format: "rgba16float" } },
   "st-rgba16f-a": { storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d-array" } },
   ro: { buffer: { type: "read-only-storage" } },
@@ -739,11 +952,18 @@ const LAYOUT = {
   uni: { buffer: { type: "uniform" } },
 };
 
+const F16 = new Float32Array(65536);
+for (let h = 0; h < 65536; h++) {
+  const e = (h >> 10) & 31, m = h & 1023, s = h & 32768 ? -1 : 1;
+  F16[h] = e === 0 ? s * (m / 1024) * 6.103515625e-5 : e === 31 ? (m ? NaN : s * Infinity) : s * (1 + m / 1024) * (2 ** (e - 15));
+}
+
 function destroyPool(pool) {
   if (!pool) return;
   for (const b of pool.res) b.destroy();
   pool.src?.destroy();
   pool.vol?.destroy();
+  pool.rgbVol?.destroy();
 }
 
 export async function createDff() {
@@ -846,11 +1066,13 @@ class Session {
       Object.assign(this, {
         res: p.res,
         m0: p.m0, tmp1: p.tmp1, sBuf: p.sBuf, q: p.q, qt: p.qt, st: p.st,
-        aif: p.aif, dio: p.dio, conf: p.conf, rgbOut: p.rgbOut, decided: p.decided,
+        aif: p.aif, dio: p.dio, conf: p.conf, layer2: p.layer2, rgbOut: p.rgbOut, decided: p.decided,
         nrmV: p.nrmV, aggTmp: p.aggTmp,
         xform: p.xform, labels: p.labels, xfCap: p.xfCap,
         src: p.src, srcView: p.srcView,
-        vol: p.vol, volArr: p.volArr, volLayers: p.volLayers, cap: p.cap, cap4: p.cap4,
+        vol: p.vol, volArr: p.volArr, volLayers: p.volLayers,
+        rgbVol: p.rgbVol, rgbVolArr: p.rgbVolArr, rgbVolLayers: p.rgbVolLayers,
+        cap: p.cap, cap4: p.cap4,
         lastAgg: p.lastAgg, u: p.u, g: p.g, out: null,
       });
       await this.grow(Math.max(4, o.frames || 40));
@@ -872,6 +1094,7 @@ class Session {
     this.aif = this.buf(N * 8);
     this.dio = this.buf(N * 4);
     this.conf = this.buf(N * 4);
+    this.layer2 = this.buf(N * 8);
     this.rgbOut = this.buf(Math.ceil((N * 3) / 4) * 4);
     this.nrmV = this.buf(vN * 16);
     this.aggTmp = this.buf(vN * 16);
@@ -889,9 +1112,11 @@ class Session {
       gnAlign: this.uni("uuuuuuu", [qw, qh, Math.floor(qw * m), Math.floor(qw * (1 - m)), Math.floor(qh * m), Math.floor(qh * (1 - m)), 0]),
       frame: this.uni("uuiuf", [vw, vh, winR, 0, this.vqscale]),
       sharpest: this.uni("uuuuuuuuu", [w, h, W, H, vw, vh, 0, B, vShift]),
+      storeRgb: this.uni("uuuuuu", [vw, vh, W, H, 0, B * vSub]),
       packFull: this.uni("uuu", [vw, vh, 4]),
       packTail: this.uni("uuu", [vw, vh, 1]),
       normVol: this.uni("uuuu", [vw, vh, 0, o.norm ? 1 : 0]),
+      peak2: this.uni("uuuu", [vw, vh, 0, 0]),
       peak: this.uni("uuuuuffff", [w, h, vw, vh, 0, this.qscale, Math.max(2, winR * vSub), 1 / (vw * vSub), 1 / (vh * vSub)]),
       packRgb: this.uni("uu", [Math.ceil((N * 3) / 4), N]),
       aggLayer: [],
@@ -926,7 +1151,7 @@ class Session {
     return this.srcView;
   }
 
-  /** Room for at least n frames in the half-res 4-slice-packed rgba16float focus volume. */
+  /** Room for at least n frames in the half-res 4-slice-packed focus & RGB keyframe volumes. */
   async grow(n) {
     if (n <= this.cap) return;
     const cap = Math.ceil(Math.max(n, Math.ceil(this.cap * 1.5)) / 4) * 4;
@@ -934,20 +1159,26 @@ class Session {
     const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
     this.device.pushErrorScope("out-of-memory");
     const vol = this.device.createTexture({ size: [this.vw, this.vh, cap4], format: "rgba16float", usage });
+    const rgbVol = this.device.createTexture({ size: [this.vw, this.vh, cap4], format: "rgba8unorm", usage });
     const oom = await this.device.popErrorScope();
-    if (oom) { vol.destroy(); this.oomFailed = true; this.free(); throw new Error(`WebGPU out of memory (${this.vw}x${this.vh}x${cap4} rgba16f): ${oom.message}`); }
+    if (oom) { vol.destroy(); rgbVol.destroy(); this.oomFailed = true; this.free(); throw new Error(`WebGPU out of memory (${this.vw}x${this.vh}x${cap4}): ${oom.message}`); }
     if (this.cap4) {
       const done4 = Math.ceil(this.n / 4);
       if (done4 > 0) {
+        const layers = Math.min(done4, this.cap4);
         const enc = this.device.createCommandEncoder();
-        enc.copyTextureToTexture({ texture: this.vol }, { texture: vol }, [this.vw, this.vh, Math.min(done4, this.cap4)]);
+        enc.copyTextureToTexture({ texture: this.vol }, { texture: vol }, [this.vw, this.vh, layers]);
+        enc.copyTextureToTexture({ texture: this.rgbVol }, { texture: rgbVol }, [this.vw, this.vh, layers]);
         this.device.queue.submit([enc.finish()]);
       }
       this.vol.destroy();
+      this.rgbVol.destroy();
     }
     const volLayers = Array.from({ length: cap4 }, (_, l) => vol.createView({ dimension: "2d", baseArrayLayer: l, arrayLayerCount: 1 }));
     const volArr = vol.createView({ dimension: "2d-array" });
-    Object.assign(this, { vol, volArr, volLayers, cap, cap4 });
+    const rgbVolLayers = Array.from({ length: cap4 }, (_, l) => rgbVol.createView({ dimension: "2d", baseArrayLayer: l, arrayLayerCount: 1 }));
+    const rgbVolArr = rgbVol.createView({ dimension: "2d-array" });
+    Object.assign(this, { vol, volArr, volLayers, rgbVol, rgbVolArr, rgbVolLayers, cap, cap4 });
 
     const inv2s2 = this.agg > 0 ? 1 / (2 * (0.55 * this.agg) ** 2) : 0;
     while (this.u.aggLayer.length < cap4) {
@@ -960,7 +1191,8 @@ class Session {
     this.g.normVol = this.bg("normVol", [volArr, this.labels, this.nrmV, this.u.normVol]);
     this.g.gaussH4 = Array.from({ length: cap4 }, (_, l) => this.bg("gaussH4", [volArr, this.nrmV, this.aggTmp, this.u.aggLayer[l]]));
     this.g.gaussV4 = Array.from({ length: cap4 }, (_, l) => this.bg("gaussV4", [this.aggTmp, volArr, this.u.aggLayer[l]]));
-    this.g.peak = this.bg("peak", [volArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.dio, this.conf, this.u.peak]);
+    this.g.peak2 = this.bg("peak2", [volArr, this.nrmV, this.labels, this.aggTmp, this.u.peak2]);
+    this.g.peak = this.bg("peak", [volArr, rgbVolArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.aif, this.aggTmp, this.dio, this.conf, this.layer2, this.u.peak]);
 
     if (cap > this.xfCap) {
       const newCap = cap;
@@ -975,7 +1207,8 @@ class Session {
       ];
       this.g.rescaleH = this.bg("rescaleH", [this.m0, this.xform, this.tmp1, this.u.frame]);
       this.g.normVol = this.bg("normVol", [volArr, this.labels, this.nrmV, this.u.normVol]);
-      this.g.peak = this.bg("peak", [volArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.dio, this.conf, this.u.peak]);
+      this.g.peak2 = this.bg("peak2", [volArr, this.nrmV, this.labels, this.aggTmp, this.u.peak2]);
+      this.g.peak = this.bg("peak", [volArr, rgbVolArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.aif, this.aggTmp, this.dio, this.conf, this.layer2, this.u.peak]);
     }
   }
 
@@ -1016,6 +1249,7 @@ class Session {
     const g16 = (v) => Math.ceil(v / 16);
     const gV = Math.ceil((Math.ceil(this.vh / SEG) * this.vw) / 64);
     const lane = k & 3, layer = k >> 2;
+    if (lane === 0) this.uni("uuuuuu", [this.vw, this.vh, this.W, this.H, k, this.B * this.vSub], this.u.storeRgb);
     const enc = d.createCommandEncoder();
     const pass = enc.beginComputePass();
 
@@ -1032,6 +1266,10 @@ class Session {
     this.dispatch(pass, "gnAlign", this.g.gnAlign[k & 1], 1);
     this.dispatch(pass, "rescaleH", this.g.rescaleH, Math.ceil(this.vw / 128), this.vh);
     this.dispatch(pass, "storeV", this.g.storeV[lane], gV);
+    if (lane === 0) {
+      const rName = "storeRgb" + sfx;
+      this.dispatch(pass, rName, this.bg(rName, [srcRes, this.shared.linearSampler, this.xform, this.rgbVolLayers[layer], this.u.storeRgb]), g16(this.vw), g16(this.vh));
+    }
     if (lane === 3) {
       this.dispatch(pass, "packVol4", this.g.packFull[layer], g16(this.vw), g16(this.vh));
     }
@@ -1125,6 +1363,9 @@ class Session {
         }
       }
 
+      this.uni("uuuu", [vw, vh, n, 0], this.u.peak2);
+      this.dispatch(pass, "peak2", this.g.peak2, g16(vw), g16(vh));
+
       this.uni("uuuuuffff", [w, h, vw, vh, n, this.qscale, rim, 1 / (vw * vSub), 1 / (vh * vSub)], this.u.peak);
       this.dispatch(pass, "peak", this.g.peak, g16(w), g16(h));
 
@@ -1132,8 +1373,8 @@ class Session {
       this.dispatch(pass, "packRGB3", this.g.packRgb, Math.ceil(rgbWords / 256));
       pass.end();
 
-      // Single staging readback for diopter, conf, packed RGB, and alignment scales.
-      const oConf = N * 4, oRgb = N * 8, oXf = oRgb + rgbWords * 4, totalBytes = oXf + n * 16;
+      // Single staging readback for diopter, conf, packed RGB, packed layer2, and alignment scales.
+      const oConf = N * 4, oRgb = N * 8, oL2 = oRgb + rgbWords * 4, oXf = oL2 + N * 8, totalBytes = oXf + n * 16;
       let stage;
       if (!shd.stageBusy) {
         shd.stageBusy = true;
@@ -1150,6 +1391,7 @@ class Session {
       enc.copyBufferToBuffer(this.dio, 0, stage, 0, N * 4);
       enc.copyBufferToBuffer(this.conf, 0, stage, oConf, N * 4);
       enc.copyBufferToBuffer(this.rgbOut, 0, stage, oRgb, rgbWords * 4);
+      enc.copyBufferToBuffer(this.layer2, 0, stage, oL2, N * 8);
       enc.copyBufferToBuffer(this.xform, 0, stage, oXf, n * 16);
       d.queue.submit([enc.finish()]);
       const oom = await d.popErrorScope();
@@ -1161,6 +1403,36 @@ class Session {
       const diopter = new Float32Array(N); diopter.set(new Float32Array(map, 0, N));
       const confOut = new Float32Array(N); confOut.set(new Float32Array(map, oConf, N));
       const colours = new Uint8Array(N * 3); colours.set(new Uint8Array(map, oRgb, N * 3));
+      const l2Raw = new Uint32Array(map, oL2, N * 2);
+      const diopter2 = new Float32Array(N), conf2 = new Float32Array(N), colours2 = new Uint8Array(N * 3);
+      let bgColours = null;
+      for (let p = 0; p < N; p++) {
+        const u0 = l2Raw[p * 2], u1 = l2Raw[p * 2 + 1];
+        if ((u0 | u1) === 0) continue;
+        const p3 = p * 3;
+        const isBgOverride = (u1 >>> 24) > 127;
+        const r2 = u1 & 255, g2 = (u1 >> 8) & 255, b2 = (u1 >> 16) & 255;
+        if (u0) {
+          const d2 = F16[u0 & 0xffff];
+          diopter2[p] = d2;
+          conf2[p] = F16[u0 >>> 16];
+          if (isBgOverride) {
+            // Primary is background whose raw AIF was polluted by near layer2: swap into clean BG + FG.
+            colours2[p3] = colours[p3]; colours2[p3 + 1] = colours[p3 + 1]; colours2[p3 + 2] = colours[p3 + 2];
+            bgColours ??= new Uint8Array(colours);
+            bgColours[p3] = r2; bgColours[p3 + 1] = g2; bgColours[p3 + 2] = b2;
+          } else {
+            colours2[p3] = r2; colours2[p3 + 1] = g2; colours2[p3 + 2] = b2;
+            if (d2 < diopter[p] - 0.3) {
+              bgColours ??= new Uint8Array(colours);
+              bgColours[p3] = r2; bgColours[p3 + 1] = g2; bgColours[p3 + 2] = b2;
+            }
+          }
+        } else if (isBgOverride) {
+          bgColours ??= new Uint8Array(colours);
+          bgColours[p3] = r2; bgColours[p3 + 1] = g2; bgColours[p3 + 2] = b2;
+        }
+      }
       const xf = new Float32Array(map, oXf, n * 4);
       const scales = new Float32Array(n);
       for (let k = 0; k < n; k++) scales[k] = Math.hypot(xf[k * 4], xf[k * 4 + 1]);
@@ -1168,7 +1440,8 @@ class Session {
       if (!tempStage) shd.stageBusy = false;
 
       return {
-        w, h, diopter, diopterSmooth: diopter, conf: confOut, colours, scales,
+        w, h, diopter, diopterSmooth: diopter, conf: confOut, colours,
+        diopter2, conf2, colours2, bgColours, scales,
         pushMs: this.pushMs, finishMs: performance.now() - t0,
       };
     } finally {
@@ -1185,11 +1458,13 @@ class Session {
       this.shared.pool = {
         key: this.poolKey, res: this.res,
         m0: this.m0, tmp1: this.tmp1, sBuf: this.sBuf, q: this.q, qt: this.qt, st: this.st,
-        aif: this.aif, dio: this.dio, conf: this.conf, rgbOut: this.rgbOut, decided: this.decided,
+        aif: this.aif, dio: this.dio, conf: this.conf, layer2: this.layer2, rgbOut: this.rgbOut, decided: this.decided,
         nrmV: this.nrmV, aggTmp: this.aggTmp,
         xform: this.xform, labels: this.labels, xfCap: this.xfCap,
         src: this.src, srcView: this.srcView,
-        vol: this.vol, volArr: this.volArr, volLayers: this.volLayers, cap: this.cap, cap4: this.cap4,
+        vol: this.vol, volArr: this.volArr, volLayers: this.volLayers,
+        rgbVol: this.rgbVol, rgbVolArr: this.rgbVolArr, rgbVolLayers: this.rgbVolLayers,
+        cap: this.cap, cap4: this.cap4,
         lastAgg: this.lastAgg, u: this.u, g: this.g,
       };
       this.shared.poolBusy = false;
@@ -1198,11 +1473,13 @@ class Session {
       for (const b of this.res) b.destroy();
       this.src?.destroy();
       this.vol?.destroy();
+      this.rgbVol?.destroy();
       if (this.ownsPool) { this.shared.pool = null; this.shared.poolBusy = false; this.ownsPool = false; }
     }
     this.res = [];
     this.src = null; this.srcView = null;
     this.vol = null; this.volArr = null; this.volLayers = [];
+    this.rgbVol = null; this.rgbVolArr = null; this.rgbVolLayers = [];
     this.g = null; this.u = null; this.m0 = null; this.cap = 0; this.cap4 = 0;
   }
 }
