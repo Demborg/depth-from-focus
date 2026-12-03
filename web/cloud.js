@@ -127,36 +127,146 @@ export const captureOrientation = (meta) => meta?.frames?.[0]?.orientation ?? me
 /** Format a distance in metres as cm / m. */
 export const formatDist = (m) => (m < 1 ? `${(m * 100).toFixed(1)} cm` : `${m.toFixed(3)} m`);
 
+/** Compose the 2D behind-foliage see-through background image and continuous far-layer depth map
+ *  by substituting valid farther layer-2 peaks (`d2 < d1 - 0.3`) and using clean `bgColours`. */
+export function composeBackgroundImage(r, colours, minConf = 1.6) {
+  const n = r.w * r.h;
+  const d1 = r.diopterSmooth ?? r.diopter;
+  const d2 = r.diopter2, c2 = r.conf2, col2 = r.colours2;
+  const dFar = new Float32Array(d1);
+  const cFar = new Float32Array(r.conf);
+  const rgb = r.bgColours ? new Uint8Array(r.bgColours) : new Uint8Array(colours);
+  if (d2 && c2) {
+    for (let p = 0; p < n; p++) {
+      if (c2[p] >= minConf && d2[p] > 0.2 && d2[p] < d1[p] - 0.3) {
+        dFar[p] = d2[p];
+        cFar[p] = c2[p];
+        if (!r.bgColours && col2) {
+          const p3 = p * 3;
+          rgb[p3] = col2[p3]; rgb[p3 + 1] = col2[p3 + 1]; rgb[p3 + 2] = col2[p3 + 2];
+        }
+      }
+    }
+  }
+  return { w: r.w, h: r.h, rgb, dFar, cFar };
+}
+
 /** Project kept depth pixels into levelled world positions, RGB [0..1] colours, depths, and
  *  (x, y) pixel coordinates (`px`) for GPU normal lookup. Masks `Z` to 0 on dropped pixels so
- *  it can be uploaded directly as an R32F depth texture for the GPU normal pass. */
-export function buildCloudBuffers(r, d, colours, T, maskOpts) {
+ *  it can be uploaded directly as an R32F depth texture for the GPU normal pass.
+ *  When dual-layer data (`r.diopter2`, `r.conf2`, `r.colours2`) is present, `maskOpts.layers`
+ *  selects `"both"` (default: dual-layer surfels), `"front"` (primary only), or `"back"`
+ *  (continuous behind-occluder background surface). */
+export function buildCloudBuffers(r, d, colours, T, maskOpts = {}) {
   const f = focalPx(r.w, r.h), invF = 1 / f, cx = r.w * 0.5 - 0.5, cy = r.h * 0.5 - 0.5;
   const w = r.w, h = r.h, n = w * h;
   const [c0, c1, c2] = [T(1, 0, 0), T(0, 1, 0), T(0, 0, 1)];
   const [c00, c01, c02] = c0, [c10, c11, c12] = c1, [c20, c21, c22] = c2;
+  const minConf = maskOpts?.conf ?? 1.6;
+  const hasL2 = !!(r.diopter2 && r.conf2 && r.colours2);
+  const layerMode = hasL2 ? (maskOpts?.layers ?? "both") : "front";
+  const inv255 = 1 / 255;
+
+  if (layerMode === "back") {
+    const { rgb, dFar, cFar } = composeBackgroundImage(r, colours, minConf);
+    const { Z, keep } = cloudMask({ w, h, conf: cFar }, dFar, maskOpts);
+    let count = 0;
+    for (let p = 0; p < n; p++) count += keep[p];
+    const pos = new Float32Array(count * 3), col = new Float32Array(count * 3), zs = new Float32Array(count);
+    const px = new Uint16Array(count * 2);
+    let k = 0;
+    for (let y = 0; y < h; y++) {
+      const v = (y - cy) * invF, row = y * w;
+      for (let x = 0; x < w; x++) {
+        const p = row + x;
+        if (!keep[p]) { Z[p] = 0; continue; }
+        const z = Z[p], X = (x - cx) * invF * z, Y = v * z, o = k * 3, p3 = p * 3;
+        pos[o] = c00 * X + c10 * Y + c20 * z;
+        pos[o + 1] = c01 * X + c11 * Y + c21 * z;
+        pos[o + 2] = c02 * X + c12 * Y + c22 * z;
+        col[o] = rgb[p3] * inv255; col[o + 1] = rgb[p3 + 1] * inv255; col[o + 2] = rgb[p3 + 2] * inv255;
+        px[k * 2] = x; px[k * 2 + 1] = y;
+        zs[k++] = z;
+      }
+    }
+    return { count, count1: count, count2: 0, f, w, h, basis: [c0, c1, c2], Z, Z2: null, pos, col, zs, px };
+  }
+
   const { Z, keep } = cloudMask(r, d, maskOpts);
-  let count = 0;
-  for (let p = 0; p < n; p++) count += keep[p];
+  let count1 = 0;
+  for (let p = 0; p < n; p++) count1 += keep[p];
+
+  let keep2 = null, Z2 = null, count2 = 0;
+  const d2 = r.diopter2, cf2 = r.conf2, col2 = r.colours2, bgCol = r.bgColours;
+  if (layerMode === "both") {
+    // Build continuous background surface ZFar so behind-occluder layer-2 surfels seamlessly
+    // connect with surrounding unobstructed background pixels for flying/blob masking & normals.
+    const dFar = new Float32Array(d), cFar = new Float32Array(r.conf);
+    for (let p = 0; p < n; p++) {
+      if (cf2[p] >= minConf && d2[p] > 0.2 && d2[p] < d[p] - 0.3) {
+        dFar[p] = d2[p]; cFar[p] = cf2[p];
+      }
+    }
+    const edge2 = Math.max(maskOpts?.edge ?? 0.02, 0.05);
+    const blob2 = (maskOpts?.blob ?? 0.002) * 0.08;
+    const farMask = cloudMask({ w, h, conf: cFar }, dFar, { ...maskOpts, edge: edge2, blob: blob2 });
+    Z2 = farMask.Z;
+    const keepFar = farMask.keep;
+    keep2 = new Uint8Array(n);
+    for (let p = 0; p < n; p++) {
+      if (!keepFar[p]) Z2[p] = 0;
+      if (cf2[p] < minConf || d2[p] <= 0.2) continue;
+      const z2 = 1 / d2[p];
+      if (z2 > 6) continue;
+      if (d2[p] < d[p] - 0.3) {
+        if (keepFar[p]) { keep2[p] = 1; count2++; }
+      } else if (d2[p] > d[p] + 0.3) {
+        keep2[p] = 1; Z2[p] = z2; count2++;
+      }
+    }
+  }
+
+  const count = count1 + count2;
   const pos = new Float32Array(count * 3), col = new Float32Array(count * 3), zs = new Float32Array(count);
   const px = new Uint16Array(count * 2);
-  const inv255 = 1 / 255;
   let k = 0;
+  // Group 1 [0 .. count1): primary layer surfels (indexed into rtNorm).
   for (let y = 0; y < h; y++) {
     const v = (y - cy) * invF, row = y * w;
     for (let x = 0; x < w; x++) {
       const p = row + x;
       if (!keep[p]) { Z[p] = 0; continue; }
       const z = Z[p], X = (x - cx) * invF * z, Y = v * z, o = k * 3, p3 = p * 3;
+      // On primary background pixels (not occluded by a farther layer2), prefer clean bgColours
+      // so thin foreground needle tips don't tint the background plane.
+      const useBg = bgCol && !(hasL2 && cf2[p] >= minConf && d2[p] > 0.2 && d2[p] < d[p] - 0.3);
+      const srcCol = useBg ? bgCol : colours;
       pos[o] = c00 * X + c10 * Y + c20 * z;
       pos[o + 1] = c01 * X + c11 * Y + c21 * z;
       pos[o + 2] = c02 * X + c12 * Y + c22 * z;
-      col[o] = colours[p3] * inv255; col[o + 1] = colours[p3 + 1] * inv255; col[o + 2] = colours[p3 + 2] * inv255;
+      col[o] = srcCol[p3] * inv255; col[o + 1] = srcCol[p3 + 1] * inv255; col[o + 2] = srcCol[p3 + 2] * inv255;
       px[k * 2] = x; px[k * 2 + 1] = y;
       zs[k++] = z;
     }
   }
-  return { count, f, w, h, basis: [c0, c1, c2], Z, pos, col, zs, px };
+  // Group 2 [count1 .. count1 + count2): secondary see-through surfels (indexed into rtNorm2).
+  if (count2 > 0) {
+    for (let y = 0; y < h; y++) {
+      const v = (y - cy) * invF, row = y * w;
+      for (let x = 0; x < w; x++) {
+        const p = row + x;
+        if (!keep2[p]) continue;
+        const z = 1 / d2[p], X = (x - cx) * invF * z, Y = v * z, o = k * 3, p3 = p * 3;
+        pos[o] = c00 * X + c10 * Y + c20 * z;
+        pos[o + 1] = c01 * X + c11 * Y + c21 * z;
+        pos[o + 2] = c02 * X + c12 * Y + c22 * z;
+        col[o] = col2[p3] * inv255; col[o + 1] = col2[p3 + 1] * inv255; col[o + 2] = col2[p3 + 2] * inv255;
+        px[k * 2] = x; px[k * 2 + 1] = y;
+        zs[k++] = z;
+      }
+    }
+  }
+  return { count, count1, count2, f, w, h, basis: [c0, c1, c2], Z, Z2: count2 > 0 ? Z2 : null, pos, col, zs, px };
 }
 
 /** 8 line-segment vertex positions (48 floats) for a camera frustum gizmo of depth `s` metres. */

@@ -37,6 +37,7 @@
   .log { font-size: 0.7rem; color: var(--pico-muted-color); white-space: pre-wrap; margin: 0; }
   main.view { position: relative; min-width: 0; margin: 0 var(--pico-spacing) var(--pico-spacing) 0; border: 1px solid var(--pico-muted-border-color); overflow: hidden; background: var(--scene-bg); }
   #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #bg2d { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--scene-bg); }
   #empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 2rem; text-align: center; color: var(--pico-muted-color); }
   #empty p { max-width: 28rem; }
   #m-list { padding-left: 1.4rem; }
@@ -114,6 +115,12 @@
         <button id="d-smooth" data-depth="smooth" aria-pressed="true">Refined</button>
         <button id="d-raw" data-depth="raw" aria-pressed="false" class="outline">Raw</button>
       </div>
+      <div role="group" id="layer-toggle" hidden>
+        <button id="l-both" data-layer="both" aria-pressed="true" title="Dual-layer 3D see-through surfels">Dual</button>
+        <button id="l-front" data-layer="front" aria-pressed="false" class="outline" title="Primary focus layer only">Front</button>
+        <button id="l-back" data-layer="back" aria-pressed="false" class="outline" title="3D behind-occluder background layer">Back</button>
+        <button id="l-bg2d" data-layer="bg2d" aria-pressed="false" class="outline" title="2D behind-foliage see-through image">2D BG</button>
+      </div>
       <label class="range" for="r-conf">Min confidence <output id="o-conf">1.6</output>
         <input id="r-conf" type="range" min="1" max="4" step="0.05" value="1.6"></label>
       <label class="range" for="r-edge">Drop depth jumps over <output id="o-edge">2.0%</output>
@@ -152,6 +159,7 @@
 
   <main class="view">
     <canvas id="gl"></canvas>
+    <canvas id="bg2d" hidden></canvas>
     <div id="labels"></div>
     <div id="empty"><p>The phone sweeps its lens through focus. Each pixel's depth is where it looked sharpest, so points appear as the focus moves through the scene.</p></div>
     <div class="hint"><span id="hint-text">drag to orbit · right-drag to pan · scroll to zoom · M to measure</span></div>

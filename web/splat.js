@@ -315,7 +315,7 @@ export function createSplatRenderer(renderer) {
     vertexShader: QUAD_VERT, fragmentShader: NORM_FRAG, depthTest: false, depthWrite: false,
   });
 
-  let rtNorm = null;
+  let rtNorm = null, rtNorm2 = null, drawCount1 = 0, drawCount2 = 0;
 
   const sharedUniforms = {
     uNormTex: { value: null },
@@ -386,17 +386,7 @@ export function createSplatRenderer(renderer) {
     }
   }
 
-  /** Upload masked depth Z (w x h) and bake bilateral-smoothed normals, denoise ratios & cosCap on GPU. */
-  function setCloud(geo, { Z, w, h, f, basis: [c0, c1, c2] }) {
-    splatPoints.geometry = geo;
-    if (!rtNorm || rtNorm.width !== w || rtNorm.height !== h) {
-      rtNorm?.dispose();
-      rtNorm = new THREE.WebGLRenderTarget(w, h, {
-        type: THREE.HalfFloatType, format: THREE.RGBAFormat,
-        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
-        depthBuffer: false, stencilBuffer: false,
-      });
-    }
+  function bakeNormalMap(Z, target, w, h, f, [c0, c1, c2]) {
     const depthTex = new THREE.DataTexture(Z, w, h, THREE.RedFormat, THREE.FloatType);
     depthTex.minFilter = depthTex.magFilter = THREE.NearestFilter;
     depthTex.generateMipmaps = false;
@@ -412,10 +402,6 @@ export function createSplatRenderer(renderer) {
       minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
       depthBuffer: false, stencilBuffer: false,
     });
-
-    const prevTarget = renderer.getRenderTarget();
-    const prevAutoClear = renderer.autoClear;
-    renderer.autoClear = false;
 
     smoothHMat.uniforms.tDepth.value = depthTex;
     smoothHMat.uniforms.uSize.value.set(w, h);
@@ -439,18 +425,59 @@ export function createSplatRenderer(renderer) {
       c0[2], c1[2], c2[2],
     );
     quadMesh.material = normMat;
-    renderer.setRenderTarget(rtNorm);
+    renderer.setRenderTarget(target);
     renderer.render(quadScene, quadCam);
-
-    renderer.setRenderTarget(prevTarget);
-    renderer.autoClear = prevAutoClear;
 
     depthTex.dispose();
     rtH.dispose();
     rtV.dispose();
+  }
+
+  /** Upload masked depth Z (and optional dual-layer Z2) and bake bilateral-smoothed normals on GPU. */
+  function setCloud(geo, { Z, Z2 = null, count, count1, count2 = 0, w, h, f, basis }) {
+    splatPoints.geometry = geo;
+    const ensureNorm = (cur) => {
+      if (cur && cur.width === w && cur.height === h) return cur;
+      cur?.dispose();
+      return new THREE.WebGLRenderTarget(w, h, {
+        type: THREE.HalfFloatType, format: THREE.RGBAFormat,
+        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+        depthBuffer: false, stencilBuffer: false,
+      });
+    };
+    rtNorm = ensureNorm(rtNorm);
+    drawCount1 = count1 ?? count ?? geo.getAttribute("position").count;
+    drawCount2 = Z2 && count2 > 0 ? count2 : 0;
+    if (drawCount2 > 0) rtNorm2 = ensureNorm(rtNorm2);
+
+    const prevTarget = renderer.getRenderTarget();
+    const prevAutoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    bakeNormalMap(Z, rtNorm, w, h, f, basis);
+    if (drawCount2 > 0) bakeNormalMap(Z2, rtNorm2, w, h, f, basis);
+    renderer.setRenderTarget(prevTarget);
+    renderer.autoClear = prevAutoClear;
+
+    const [, , c2] = basis;
     sharedUniforms.uNormTex.value = rtNorm.texture;
     sharedUniforms.uCapFocal.value = f;
     sharedUniforms.uCapFwd.value.set(c2[0], c2[1], c2[2]);
+  }
+
+  function drawLayers(mat, camera) {
+    splatPoints.material = mat;
+    if (drawCount2 > 0 && rtNorm2) {
+      sharedUniforms.uNormTex.value = rtNorm.texture;
+      splatPoints.geometry.setDrawRange(0, drawCount1);
+      renderer.render(splatScene, camera);
+      sharedUniforms.uNormTex.value = rtNorm2.texture;
+      splatPoints.geometry.setDrawRange(drawCount1, drawCount2);
+      renderer.render(splatScene, camera);
+      splatPoints.geometry.setDrawRange(0, drawCount1 + drawCount2);
+      sharedUniforms.uNormTex.value = rtNorm.texture;
+    } else {
+      renderer.render(splatScene, camera);
+    }
   }
 
   return {
@@ -470,12 +497,10 @@ export function createSplatRenderer(renderer) {
       renderer.autoClear = false;
       renderer.setClearColor(clearCol, 0);
       renderer.clear(true, true, false);
-      splatPoints.material = depthMat;
-      renderer.render(splatScene, camera);
+      drawLayers(depthMat, camera);
 
       // Pass 2: order-independent EWA Gaussian accumulation.
-      splatPoints.material = accumMat;
-      renderer.render(splatScene, camera);
+      drawLayers(accumMat, camera);
 
       // Pass 3: normalize onto main canvas with silhouette AA + write splat depth, then scene helpers.
       renderer.setRenderTarget(null);
@@ -497,6 +522,7 @@ export function createSplatRenderer(renderer) {
       rt.depthTexture?.dispose();
       rt.dispose();
       rtNorm?.dispose();
+      rtNorm2?.dispose();
       smoothHMat.dispose();
       smoothVMat.dispose();
       normMat.dispose();

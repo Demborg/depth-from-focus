@@ -7,7 +7,7 @@ import { RemoteLink } from "./net/link.js";
 import { pairString, parsePairString } from "./net/signal.js";
 import { unpackPoints, unpackResult, unpackAifJpeg } from "./net/pack.js";
 import { laggedDiopters } from "./lag.js";
-import { focalPx, makeLevelTransform, urlOpts, captureOrientation, buildCloudBuffers, frustumPositions, formatDist } from "./cloud.js";
+import { focalPx, makeLevelTransform, urlOpts, captureOrientation, buildCloudBuffers, composeBackgroundImage, frustumPositions, formatDist } from "./cloud.js";
 import { createSplatRenderer } from "./splat.js";
 
 const $ = (id) => document.getElementById(id);
@@ -200,8 +200,20 @@ function addLivePoints(m) {
 }
 
 // ---------------------------------------------------------------- geometry
-const view = { depth: "smooth", conf: 1.6, size: 2, level: true, edge: 0.02, blob: 0.002 };
+const initLayers = new URLSearchParams(location.search).get("layers");
+const view = { depth: "smooth", layers: ["both", "front", "back", "bg2d"].includes(initLayers) ? initLayers : "both", conf: 1.6, size: 2, level: true, edge: 0.02, blob: 0.002 };
 const makeTransform = (meta) => makeLevelTransform(view.level ? captureOrientation(meta) : null);
+
+function syncLayerToggle(r) {
+  const hasL2 = !!(r?.diopter2 && r?.conf2 && r?.colours2);
+  $("layer-toggle").hidden = !hasL2;
+  if (!hasL2) view.layers = "front";
+  document.querySelectorAll("[data-layer]").forEach((o) => {
+    const on = o.dataset.layer === view.layers;
+    o.setAttribute("aria-pressed", on);
+    o.classList.toggle("outline", !on);
+  });
+}
 
 function syncDepthToggle(r) {
   const distinct = !!(r?.diopter && r?.diopterSmooth && r.diopter !== r.diopterSmooth);
@@ -214,19 +226,41 @@ function syncDepthToggle(r) {
       o.classList.toggle("outline", !on);
     });
   }
+  syncLayerToggle(r);
 }
 
 let lastBuildMs = 0;
+
+function drawBg2d(r, colours) {
+  const cv = $("bg2d");
+  const { w, h, rgb } = composeBackgroundImage(r, colours, view.conf);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  const ctx = cv.getContext("2d");
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  for (let p = 0, i = 0, j = 0; p < w * h; p++, i += 3, j += 4) {
+    d[j] = rgb[i]; d[j + 1] = rgb[i + 1]; d[j + 2] = rgb[i + 2]; d[j + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
 
 function build() {
   if (!capture) return;
   const tb = performance.now();
   $("empty").hidden = true;
   const { result: r, colours, meta } = capture;
+  const isBg2d = view.layers === "bg2d" && !!(r.diopter2 && r.conf2);
+  $("bg2d").hidden = !isBg2d;
+  $("gl").hidden = isBg2d;
+  if (isBg2d) {
+    drawBg2d(r, colours);
+    lastBuildMs = performance.now() - tb;
+    return;
+  }
   const d = view.depth === "smooth" ? r.diopterSmooth : r.diopter;
   const T = makeTransform(meta);
   const buf = buildCloudBuffers(r, d, colours, T, view);
-  const { count: k, f, pos, col, zs, px } = buf;
+  const { count: k, count2 = 0, f, pos, col, zs, px } = buf;
   disposeObj(cloud);
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
@@ -240,7 +274,7 @@ function build() {
   cloud = new THREE.Points(g, mat);
   scene.add(cloud);
   lastBuildMs = performance.now() - tb;
-  $("s-pts").textContent = k.toLocaleString();
+  $("s-pts").textContent = count2 > 0 ? `${k.toLocaleString()} (+${count2.toLocaleString()} L2)` : k.toLocaleString();
   // Percentiles from every 16th point: plenty for a range readout, and cheap at full res.
   const sample = (get) => { const a = new Float32Array(Math.ceil(k / 16)); for (let i = 0, j = 0; i < k; i += 16) a[j++] = get(i); return a.sort(); };
   const sorted = sample((i) => zs[i]);
@@ -295,6 +329,14 @@ document.querySelectorAll("[data-depth]").forEach((b) => b.addEventListener("cli
   document.querySelectorAll("[data-depth]").forEach((o) => { o.setAttribute("aria-pressed", o === b); o.classList.toggle("outline", o !== b); });
   build();
 }));
+function setLayerMode(mode) {
+  if (!["both", "front", "back", "bg2d"].includes(mode)) return;
+  view.layers = mode;
+  syncLayerToggle(capture?.result);
+  build();
+  renderFrame();
+}
+document.querySelectorAll("[data-layer]").forEach((b) => b.addEventListener("click", () => setLayerMode(b.dataset.layer)));
 function syncRenderToggle() {
   document.querySelectorAll("[data-render]").forEach((o) => {
     const on = o.dataset.render === renderMode;
@@ -631,6 +673,9 @@ window.viewer = {
   get capture() { return capture; }, get cloud() { return cloud; }, get buildMs() { return lastBuildMs; },
   get renderMode() { return renderMode; },
   setRenderMode,
+  get layerMode() { return view.layers; },
+  setLayerMode,
+  get bgCanvas() { return $("bg2d"); },
 };
 
 const stackId = new URLSearchParams(location.search).get("stack");
