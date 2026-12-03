@@ -10,9 +10,9 @@
 //     full-res all-in-focus image from peak SML sharpness (early-exit per pixel)
 //     early points: pixels whose peak is clearly behind the sweep (streamed to the viewer)
 //   at the end
-//     per-pixel volume stats, in-place 1-pass convex separable box aggregation on L1-normalised
-//     probability curves, full-res hardware-bilinear peak with contiguous FWHM centroid &
-//     field-curvature calibration, GPU-packed RGB readback
+//     per-pixel volume stats, in-place 1-pass convex separable isotropic Gaussian aggregation on
+//     L1-normalised probability curves, full-res hardware-bilinear peak with contiguous FWHM
+//     centroid & field-curvature calibration, GPU-packed RGB readback
 //
 // Core WebGPU 1.0 only (<= 16 KB workgroup memory, <= 8 storage buffers/stage,
 // <= 4 storage textures/stage, <= 128 MB per buffer) so it runs identically on Pixel 9 / Mali-G715.
@@ -507,7 +507,7 @@ struct U { vw: u32, vh: u32, n: u32, norm: u32 }
   },
   // Horizontal isotropic Gaussian filter over one 4-slice layer of vol4 (L1-normalised on the fly;
   // 1D weights precomputed once per workgroup in shared memory so inner loop is pure FMAs).
-  boxH4: {
+  gaussH4: {
     layout: ["tex-a", "ro", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var vol: texture_2d_array<f32>;
@@ -515,11 +515,11 @@ struct U { vw: u32, vh: u32, n: u32, norm: u32 }
 @group(0) @binding(2) var<storage, read_write> dst: array<vec4f>;
 struct U { w: u32, h: u32, r: i32, l: u32, inv2s2: f32 }
 @group(0) @binding(3) var<uniform> u: U;
-var<workgroup> sh: array<vec4f, 256>;
-var<workgroup> wts: array<f32, 65>;
+var<workgroup> sh: array<vec4f, 160>;
+var<workgroup> wts: array<f32, 25>;
 @compute @workgroup_size(128, 1) fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
   let y = wg.y; if (y >= u.h) { return; }
-  let r = min(u.r, 32); let W = i32(u.w); let x0 = i32(wg.x * 128u);
+  let r = min(u.r, 12); let W = i32(u.w); let x0 = i32(wg.x * 128u);
   if (i32(lid.x) <= 2 * r) {
     let fd = f32(i32(lid.x) - r);
     wts[lid.x] = exp(-fd * fd * u.inv2s2);
@@ -544,7 +544,7 @@ var<workgroup> wts: array<f32, 65>;
   },
   // Vertical isotropic Gaussian filter (coalesced 16x16 tiles, workgroup-cached weights, 2D-tiled
   // textureStore) writing smoothed 4-slice probability in-place into vol4.
-  boxV4: {
+  gaussV4: {
     layout: ["ro", "st-rgba16f-a", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var<storage, read> src: array<vec4f>;
@@ -912,8 +912,8 @@ class Session {
     this.g.packFull = volLayers.map((lv) => this.bg("packVol4", [this.sBuf[0], this.sBuf[1], this.sBuf[2], this.sBuf[3], lv, this.u.packFull]));
     this.g.packTail = volLayers.map((lv) => this.bg("packVol4", [this.sBuf[0], this.sBuf[1], this.sBuf[2], this.sBuf[3], lv, this.u.packTail]));
     this.g.normVol = this.bg("normVol", [volArr, this.nrmV, this.u.normVol]);
-    this.g.boxH4 = Array.from({ length: cap4 }, (_, l) => this.bg("boxH4", [volArr, this.nrmV, this.aggTmp, this.u.aggLayer[l]]));
-    this.g.boxV4 = Array.from({ length: cap4 }, (_, l) => this.bg("boxV4", [this.aggTmp, volArr, this.u.aggLayer[l]]));
+    this.g.gaussH4 = Array.from({ length: cap4 }, (_, l) => this.bg("gaussH4", [volArr, this.nrmV, this.aggTmp, this.u.aggLayer[l]]));
+    this.g.gaussV4 = Array.from({ length: cap4 }, (_, l) => this.bg("gaussV4", [this.aggTmp, volArr, this.u.aggLayer[l]]));
     this.g.peak = this.bg("peak", [volArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.dio, this.conf, this.u.peak]);
 
     if (cap > this.xfCap) {
@@ -1073,8 +1073,8 @@ class Session {
         }
         const vgx = Math.ceil(vw / 128);
         for (let l = 0; l < n4; l++) {
-          this.dispatch(pass, "boxH4", this.g.boxH4[l], vgx, vh);
-          this.dispatch(pass, "boxV4", this.g.boxV4[l], g16(vw), g16(vh));
+          this.dispatch(pass, "gaussH4", this.g.gaussH4[l], vgx, vh);
+          this.dispatch(pass, "gaussV4", this.g.gaussV4[l], g16(vw), g16(vh));
         }
       }
 
