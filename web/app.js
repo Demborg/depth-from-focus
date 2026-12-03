@@ -293,11 +293,12 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       const p = setFocus(req).then(() => ({ req, ta, tb: performance.now() }));
       return { req, ta, p };
     };
-    const focusCmds = fast ? [{ t_req_ms: Math.max(0, tRamp0 - 33.3), focus_requested: lo, t_apply_ms: 0 }] : null;
+    // In standalone fast mode (skipLead) the lens is already parked at lo and focus_cmds holds the
+    // full timeline, so start the ramp at step 1 instead of spending a frame re-requesting lo.
+    // Keep step 0 in paired early-point mode so dff-worker's streamDecided(metas) sees lo at i=0.
+    const firstCmd = skipLead && n > 1 ? 1 : 0;
+    const focusCmds = fast ? (firstCmd ? [{ t_req_ms: Math.max(0, tRamp0 - 33.3), focus_requested: lo, t_apply_ms: 0 }] : []) : null;
     let tLastReq = 0, skippedLead = 0;
-    // In fast mode the lens is already parked at lo, so start the ramp at step 1 instead of
-    // spending a frame re-requesting lo.
-    const firstCmd = fast && n > 1 ? 1 : 0;
     let pendingFocus = startFocus(firstCmd);
     const totalSteps = (n - firstCmd) + maxTail;
     for (let step = 0; step < totalSteps; step++) {
