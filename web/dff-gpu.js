@@ -37,26 +37,44 @@ fn fieldCurve(d: f32, x: u32, y: u32, w: u32, h: u32) -> f32 {
 // Contiguous half-maximum main-lobe centroid in diopter space: walking left/right from k while
 // V > thresh makes weights vanish smoothly at lobe edges, eliminating k -> k+1 focal-step contour
 // cracks while staying immune to secondary occlusion peaks and adapting automatically to wide DOF.
+// On coarse sweeps where the lobe is undersampled (<= 2 slices above half-max), falls back to an
+// exact 3-point non-uniform log-Gaussian PSF vertex so depths don't staircase to discrete slices.
 const FWHM_CENTROID = (vCall) => /* wgsl */ `
 fn fwhmCentroid(p0: vec2f, k: u32, n: u32, best: f32, vmin: f32) -> f32 {
   let thresh = vmin + 0.50 * (best - vmin);
   let dd0 = 0.5 * abs(labels[min(k + 1u, n - 1u)] - labels[select(0u, k - 1u, k > 0u)]);
   var sw = max(best - thresh, 0.0) * dd0;
   var sd = sw * labels[k];
+  var cnt = 1u;
   for (var o = 1u; o <= k; o++) {
     let j = k - o;
     let v = max(${vCall("j")}, 0.0);
     if (v <= thresh) { break; }
     let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, n - 1u);
     let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
-    sw += w; sd += w * labels[j];
+    sw += w; sd += w * labels[j]; cnt += 1u;
   }
   for (var j = k + 1u; j < n; j++) {
     let v = max(${vCall("j")}, 0.0);
     if (v <= thresh) { break; }
     let jL = select(0u, j - 1u, j > 0u); let jR = min(j + 1u, n - 1u);
     let w = (v - thresh) * (0.5 * abs(labels[jR] - labels[jL]));
-    sw += w; sd += w * labels[j];
+    sw += w; sd += w * labels[j]; cnt += 1u;
+  }
+  if (cnt <= 2u && k > 0u && k + 1u < n) {
+    let a = labels[k - 1u] - labels[k];
+    let b = labels[k + 1u] - labels[k];
+    if (abs(a) > 1e-4 && abs(b) > 1e-4 && a * b < 0.0) {
+      let y0 = log(max(${vCall("k - 1u")} - vmin, 1e-6));
+      let y1 = log(max(best - vmin, 1e-6));
+      let y2 = log(max(${vCall("k + 1u")} - vmin, 1e-6));
+      let da = y0 - y1; let db = y2 - y1;
+      let den = 2.0 * (b * da - a * db);
+      if (abs(den) > 1e-12) {
+        let dx = clamp(-(a * a * db - b * b * da) / den, min(a, b) * 0.5, max(a, b) * 0.5);
+        return labels[k] + dx;
+      }
+    }
   }
   return select(labels[k], sd / sw, sw > 0.0);
 }`;
@@ -95,40 +113,53 @@ function srcShaders(ext) {
 struct U { w: u32, h: u32, vw: u32, vh: u32, qw: u32, qh: u32 }
 @group(0) @binding(3) var<uniform> u: U;
 ${LUMA}
-var<workgroup> tile: array<f32, 324>;
+var<workgroup> tile: array<f32, 400>;
 var<workgroup> mlTile: array<f32, 256>;
+var<workgroup> hTile: array<f32, 100>;
 @compute @workgroup_size(16, 16) fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let bx = i32(wg.x * 16u) - 1; let by = i32(wg.y * 16u) - 1;
+  let bx = i32(wg.x * 16u) - 2; let by = i32(wg.y * 16u) - 2;
   let W = i32(u.w); let H = i32(u.h);
-  for (var t = li; t < 324u; t += 256u) {
-    let x = clamp(bx + i32(t % 18u), 0, W - 1); let y = clamp(by + i32(t / 18u), 0, H - 1);
+  for (var t = li; t < 400u; t += 256u) {
+    let x = clamp(bx + i32(t % 20u), 0, W - 1); let y = clamp(by + i32(t / 20u), 0, H - 1);
     tile[t] = luma(${SRC_LOAD(ext, "vec2i(x, y)")});
   }
   workgroupBarrier();
   let gx = wg.x * 16u + lid.x; let gy = wg.y * 16u + lid.y;
   var m = 0.0;
   if (gx < u.w && gy < u.h) {
-    let idx = (lid.y + 1u) * 18u + (lid.x + 1u);
+    let idx = (lid.y + 2u) * 20u + (lid.x + 2u);
     let c = tile[idx];
     if (gx > 0u && gy > 0u && gx < u.w - 1u && gy < u.h - 1u) {
-      let ml = abs(2.0 * c - tile[idx - 1u] - tile[idx + 1u]) + abs(2.0 * c - tile[idx - 18u] - tile[idx + 18u]);
+      let ml = abs(2.0 * c - tile[idx - 1u] - tile[idx + 1u]) + abs(2.0 * c - tile[idx - 20u] - tile[idx + 20u]);
       m = ml / (c + 0.35);
     }
   }
   mlTile[li] = m;
+  if (li < 100u) {
+    let hx = li % 10u; let hy = li / 10u;
+    let b = (hy * 2u) * 20u + (hx * 2u);
+    hTile[li] = 0.25 * (tile[b] + tile[b + 1u] + tile[b + 20u] + tile[b + 21u]);
+  }
   workgroupBarrier();
   if ((lid.x & 1u) == 0u && (lid.y & 1u) == 0u) {
     let vx = wg.x * 8u + (lid.x >> 1u); let vy = wg.y * 8u + (lid.y >> 1u);
     if (vx < u.vw && vy < u.vh) {
-      m0[vy * u.vw + vx] = 0.25 * (mlTile[li] + mlTile[li + 1u] + mlTile[li + 16u] + mlTile[li + 17u]);
+      let m1 = 0.25 * (mlTile[li] + mlTile[li + 1u] + mlTile[li + 16u] + mlTile[li + 17u]);
+      var ml2 = 0.0;
+      if (vx > 0u && vy > 0u && vx < u.vw - 1u && vy < u.vh - 1u) {
+        let hi2 = ((lid.y >> 1u) + 1u) * 10u + ((lid.x >> 1u) + 1u);
+        let hc = hTile[hi2];
+        ml2 = (abs(2.0 * hc - hTile[hi2 - 1u] - hTile[hi2 + 1u]) + abs(2.0 * hc - hTile[hi2 - 10u] - hTile[hi2 + 10u])) / (hc + 0.35);
+      }
+      m0[vy * u.vw + vx] = 0.70 * m1 + 0.30 * ml2;
     }
   }
   if ((lid.x & 3u) == 0u && (lid.y & 3u) == 0u) {
     let qx = wg.x * 4u + (lid.x >> 2u); let qy = wg.y * 4u + (lid.y >> 2u);
     if (qx < u.qw && qy < u.qh) {
       var s = 0.0;
-      let base = (lid.y + 1u) * 18u + (lid.x + 1u);
-      for (var j = 0u; j < 4u; j++) { for (var i = 0u; i < 4u; i++) { s += tile[base + j * 18u + i]; } }
+      let base = (lid.y + 2u) * 20u + (lid.x + 2u);
+      for (var j = 0u; j < 4u; j++) { for (var i = 0u; i < 4u; i++) { s += tile[base + j * 20u + i]; } }
       q[qy * u.qw + qx] = s * 0.0625;
     }
   }
@@ -473,36 +504,48 @@ ${FWHM_CENTROID((j) => `V(vec2u(p0), ${j})`)}
   out.data[i] = vec4u(p, bitcast<u32>(z), bitcast<u32>(aif[p].y), bitcast<u32>(conf));
 }`,
   },
-  // Half-res per-pixel volume stats: (vmin, L1 invDen, conf) at 540x960 (~0.25 ms).
+  // Half-res per-pixel volume stats: (vmin, L1 invDen, conf, rawSpan) at 540x960 (~0.25 ms).
+  // Integrates over diopter labels with trapezoidal weights dd(k) so L1 probability density and
+  // confidence stay invariant to non-uniform diopter spacing and frame-timing jitter.
   normVol: {
-    layout: ["tex-a", "rw", "uni"],
+    layout: ["tex-a", "ro", "rw", "uni"],
     code: /* wgsl */ `
 @group(0) @binding(0) var vol: texture_2d_array<f32>;
-@group(0) @binding(1) var<storage, read_write> nrmV: array<vec4f>;
+@group(0) @binding(1) var<storage, read> labels: array<f32>;
+@group(0) @binding(2) var<storage, read_write> nrmV: array<vec4f>;
 struct U { vw: u32, vh: u32, n: u32, norm: u32 }
-@group(0) @binding(2) var<uniform> u: U;
+@group(0) @binding(3) var<uniform> u: U;
+fn dd(k: u32) -> f32 {
+  let l = select(0u, k - 1u, k > 0u);
+  let r = min(k + 1u, u.n - 1u);
+  return max(0.5 * abs(labels[r] - labels[l]), 1e-4);
+}
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= u.vw || id.y >= u.vh) { return; }
   let pt = vec2u(id.x, id.y);
   let full4 = u.n >> 2u; let rem = u.n & 3u;
-  var sum = 0.0; var lo = 3.4e38; var hi = -3.4e38;
+  var sum = 0.0; var wsum = 0.0; var lo = 3.4e38; var hi = -3.4e38;
   for (var j4 = 0u; j4 < full4; j4++) {
     let v = textureLoad(vol, pt, j4, 0);
-    sum += v.x + v.y + v.z + v.w;
+    let b = j4 * 4u;
+    let w0 = dd(b); let w1 = dd(b + 1u); let w2 = dd(b + 2u); let w3 = dd(b + 3u);
+    sum += v.x * w0 + v.y * w1 + v.z * w2 + v.w * w3;
+    wsum += w0 + w1 + w2 + w3;
     lo = min(lo, min(min(v.x, v.y), min(v.z, v.w)));
     hi = max(hi, max(max(v.x, v.y), max(v.z, v.w)));
   }
   if (rem > 0u) {
     let v = textureLoad(vol, pt, full4, 0);
-    sum += v.x; lo = min(lo, v.x); hi = max(hi, v.x);
-    if (rem > 1u) { sum += v.y; lo = min(lo, v.y); hi = max(hi, v.y); }
-    if (rem > 2u) { sum += v.z; lo = min(lo, v.z); hi = max(hi, v.z); }
+    let b = full4 * 4u;
+    let w0 = dd(b); sum += v.x * w0; wsum += w0; lo = min(lo, v.x); hi = max(hi, v.x);
+    if (rem > 1u) { let w1 = dd(b + 1u); sum += v.y * w1; wsum += w1; lo = min(lo, v.y); hi = max(hi, v.y); }
+    if (rem > 2u) { let w2 = dd(b + 2u); sum += v.z * w2; wsum += w2; lo = min(lo, v.z); hi = max(hi, v.z); }
   }
-  let nf = f32(u.n);
-  let conf = hi / max(sum / nf, 1e-9);
+  let meanD = sum / max(wsum, 1e-9);
+  let conf = hi / max(meanD, 1e-9);
   let vmin = select(0.0, lo, u.norm != 0u);
-  let invDen = select(1.0, 1.0 / max(sum - nf * lo, 1e-12), u.norm != 0u);
-  nrmV[id.y * u.vw + id.x] = vec4f(vmin, invDen, conf, 0.0);
+  let invDen = select(1.0, 1.0 / max(sum - wsum * lo, 1e-12), u.norm != 0u);
+  nrmV[id.y * u.vw + id.x] = vec4f(vmin, invDen, conf, hi - lo);
 }`,
   },
   // Horizontal isotropic Gaussian filter over one 4-slice layer of vol4 (L1-normalised on the fly;
@@ -653,10 +696,13 @@ var<workgroup> safeBox: vec4f;
   let x0 = u32(cfx); let y0 = u32(cfy);
   let x1 = min(x0 + 1u, u.vw - 1u); let y1 = min(y0 + 1u, u.vh - 1u);
   let ax = cfx - f32(x0); let ay = cfy - f32(y0);
-  let c0 = mix(nrmV[y0 * u.vw + x0].z, nrmV[y0 * u.vw + x1].z, ax);
-  let c1 = mix(nrmV[y1 * u.vw + x0].z, nrmV[y1 * u.vw + x1].z, ax);
+  let n00 = nrmV[y0 * u.vw + x0]; let n10 = nrmV[y0 * u.vw + x1];
+  let n01 = nrmV[y1 * u.vw + x0]; let n11 = nrmV[y1 * u.vw + x1];
+  let c = mix(mix(n00.z, n10.z, ax), mix(n01.z, n11.z, ax), ay);
+  let rawSpan = mix(mix(n00.w, n10.w, ax), mix(n01.w, n11.w, ax), ay);
+  let cGated = c * clamp((rawSpan - 0.004) / 0.008, 0.0, 1.0);
   dio[p] = fieldCurve(d, id.x, id.y, u.w, u.h);
-  conf[p] = select(mix(c0, c1, ay), 0.0, oob || atStop);
+  conf[p] = select(cGated, 0.0, oob || atStop);
 }`,
   },
   // Pack 4-byte RGBA words from aif into a tightly packed 3-byte RGB stream on GPU.
@@ -911,7 +957,7 @@ class Session {
     this.lastAgg = this.agg;
     this.g.packFull = volLayers.map((lv) => this.bg("packVol4", [this.sBuf[0], this.sBuf[1], this.sBuf[2], this.sBuf[3], lv, this.u.packFull]));
     this.g.packTail = volLayers.map((lv) => this.bg("packVol4", [this.sBuf[0], this.sBuf[1], this.sBuf[2], this.sBuf[3], lv, this.u.packTail]));
-    this.g.normVol = this.bg("normVol", [volArr, this.nrmV, this.u.normVol]);
+    this.g.normVol = this.bg("normVol", [volArr, this.labels, this.nrmV, this.u.normVol]);
     this.g.gaussH4 = Array.from({ length: cap4 }, (_, l) => this.bg("gaussH4", [volArr, this.nrmV, this.aggTmp, this.u.aggLayer[l]]));
     this.g.gaussV4 = Array.from({ length: cap4 }, (_, l) => this.bg("gaussV4", [this.aggTmp, volArr, this.u.aggLayer[l]]));
     this.g.peak = this.bg("peak", [volArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.dio, this.conf, this.u.peak]);
@@ -928,6 +974,7 @@ class Session {
         this.bg("gnAlign", [this.st[0], this.st[1], this.xform, this.u.gnAlign]),
       ];
       this.g.rescaleH = this.bg("rescaleH", [this.m0, this.xform, this.tmp1, this.u.frame]);
+      this.g.normVol = this.bg("normVol", [volArr, this.labels, this.nrmV, this.u.normVol]);
       this.g.peak = this.bg("peak", [volArr, this.shared.linearSampler, this.nrmV, this.labels, this.xform, this.dio, this.conf, this.u.peak]);
     }
   }
