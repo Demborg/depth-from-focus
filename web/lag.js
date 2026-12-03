@@ -1,8 +1,8 @@
 // Lens-lag relabelling: during a continuous sweep the Pixel 9's lens trails focus requests by
-// ~245 ms from request to frame arrival (t_grab_ms), or ~271 ms to post-JPEG t_ms on legacy
-// stacks recorded before t_grab_ms existed.
+// ~215 ms from request to frame arrival (t_grab_ms, calibrated from live up/down ChArUco probes
+// and settleProbe midpoint), or ~271 ms to post-JPEG t_ms on legacy stacks without t_grab_ms.
 export const PIXEL9_LAG_MS = 271;
-export const PIXEL9_GRAB_LAG_MS = 245;
+export const PIXEL9_GRAB_LAG_MS = 215;
 
 /** Focus (1/m) of each frame at grab time, given request times (either on `cmds` from a decoupled
  *  focus driver, or directly on `frames`); the lens trails requests by lagMs. */

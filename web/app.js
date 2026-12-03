@@ -40,7 +40,10 @@ async function post(path, body, type = "application/json") {
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
 }
 
-const remoteLog = (obj) => (["localhost", "127.0.0.1"].includes(location.hostname) ? post("/api/log", JSON.stringify(obj)).catch(() => {}) : undefined);
+const urlParams = new URLSearchParams(location.search);
+const remoteUpload = urlParams.has("upload");
+const devServer = ["localhost", "127.0.0.1"].includes(location.hostname) || remoteUpload;
+const remoteLog = (obj) => (devServer ? post("/api/log", JSON.stringify(obj)).catch(() => {}) : undefined);
 
 function nextFrame() {
   return new Promise((res) => video.requestVideoFrameCallback((now, meta) => res(meta)));
@@ -224,14 +227,21 @@ function makeHighlighter(canvasEl) {
 }
 
 // Where sweep frames go: the dev server (python3 server.py, reached over adb reverse on
-// localhost), a paired viewer over WebRTC, or nowhere (standalone demo: just the highlight).
-const devServer = ["localhost", "127.0.0.1"].includes(location.hostname);
-const serverSink = (id) => devServer
-  ? {
-      frame: (i, blob) => post(`/api/frame?stack=${id}&i=${i}`, blob, "image/jpeg"),
-      meta: (obj) => post(`/api/meta?stack=${id}`, JSON.stringify(obj)),
-    }
-  : { frame: async () => {}, meta: async () => {} };
+// localhost or ?upload=1 over an authenticated tunnel), a paired viewer over WebRTC, or nowhere.
+const serverSink = (id) => {
+  if (!devServer) return { frame: async () => {}, meta: async () => {} };
+  let sent = 0, total = 0;
+  return {
+    frame: (i, blob) => {
+      total++;
+      return post(`/api/frame?stack=${id}&i=${i}`, blob, "image/jpeg").then(() => {
+        sent++;
+        if (remoteUpload && !sweeping) status(`uploading ${sent}/${total}…`);
+      });
+    },
+    meta: (obj) => post(`/api/meta?stack=${id}`, JSON.stringify(obj)),
+  };
+};
 
 let sweeping = false, computing = false;
 
@@ -270,17 +280,15 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     local = localDepth.begin(maxAlloc, { onPoints, early: !!onPoints, lag: settle === 0, width: vW, height: vH });
     // Park at lo and lock exposure + white balance (capping shutter to <= 30 ms in dim light
     // so the sensor stays locked at a rock-solid 30 fps with zero mid-sweep AE/FPS shifts).
-    // Pixel 9 VCM settles in ~236 ms relaxing toward far (<= 1.5 D) vs ~460 ms pulling to macro;
-    // overlap lockAuto() with the park settle rather than stacking a fixed sleep on top.
+    // Live Pixel 9 settleProbe (0.12 <-> 1.6 m) confirmed both directions settle in ~240-250 ms;
+    // overlap lockAuto() with a 280 ms park window, then flush one frame via nextFrame() so any
+    // Camera2 session-reconfigure stall clears BEFORE the focus ramp starts.
     const tPark0 = performance.now();
     await setFocus(lo);
     const locked = lock ? await lockAuto({ maxExpMs: fast ? 30 : 0 }) : null;
-    const startD = 1 / lo, curD = s0.focusDistance > 0 ? 1 / s0.focusDistance : null;
-    const targetParkMs = startD <= 1.5
-      ? 260
-      : Math.round(Math.min(460, Math.max(250, 200 + Math.abs((curD ?? 1) - startD) * 40)));
-    const remPark = targetParkMs - (performance.now() - tPark0);
+    const remPark = 280 - (performance.now() - tPark0);
     if (remPark > 0) await sleep(remPark);
+    if (fast) await nextFrame();
     const parkWallMs = Math.round(performance.now() - tPark0);
     const reqAt = (idx) => {
       const u = Math.min(idx, n - 1) / Math.max(1, n - 1);
@@ -329,9 +337,10 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       // Kick off the next focus step immediately so applyConstraints (~9-12 ms) overlaps
       // createImageBitmap and worker GPU push.
       if (cmdIdx + 1 < n) pendingFocus = startFocus(cmdIdx + 1);
-      // Skip duplicate frames arriving while the lens is still parked at lo (inside the 245 ms
-      // Camera2+VCM lag window), keeping one clean anchor frame right before the ramp moves.
-      if (skipLead && !isTail && tGrab - PIXEL9_GRAB_LAG_MS < tRamp0 - 67) {
+      // Skip duplicate frames arriving while the lens is still parked at lo (inside the
+      // Camera2+VCM lag window), keeping two clean anchor frames right before the ramp moves
+      // so far (~1 m) targets never clip against frame 0.
+      if (skipLead && !isTail && tGrab - PIXEL9_GRAB_LAG_MS < tRamp0 - 100) {
         skippedLead++;
         onProgress?.(Math.min(cmdIdx + 1, n), n);
         status(`sweeping ${Math.min(100, Math.round(((cmdIdx + 1) / n) * 100))}%`);
@@ -799,15 +808,87 @@ document.addEventListener("visibilitychange", () => {
     start().catch((e) => { syncSweepBtn(); status("tap to start camera"); log("resume:", String(e)); });
   }
 });
+// Optional remote-upload mode (?upload=1): lets a phone over a tunnel upload fast depth+AIF
+// results (~1.5 MB), optional raw full stacks (~15 MB), and 1-tap settle+timing probes to server.py.
+let uploadRaw = urlParams.has("raw");
+let uploadDoneP = Promise.resolve();
+async function uploadFastResult({ result, colours }, metaObj) {
+  status("uploading result…");
+  const id = metaObj.id;
+  const [aifBlob, packed] = await Promise.all([
+    packAifJpeg(colours, result.w, result.h),
+    packResult(result),
+  ]);
+  const metaOut = { ...metaObj, depth_compressed: packed.compressed };
+  await Promise.all([
+    post(`/api/blob?stack=${id}&name=aif.jpg`, aifBlob, "image/jpeg"),
+    post(`/api/blob?stack=${id}&name=depth.bin`, packed.blob, "application/octet-stream"),
+    post(`/api/meta?stack=${id}`, JSON.stringify(metaOut)),
+  ]);
+  remoteLog({ kind: "sweep", id, params: metaObj.params, perf: metaObj.perf });
+  status(`uploaded ${id.slice(11, 19)} (${Math.round((aifBlob.size + packed.blob.size) / 1024)} KB)`);
+}
+if (remoteUpload && !pairing) {
+  const bar = document.getElementById("bar");
+  const rawBtn = document.createElement("button");
+  rawBtn.className = "outline secondary";
+  const syncRawBtn = () => {
+    rawBtn.textContent = uploadRaw ? "Raw: ON" : "Raw: off";
+    rawBtn.setAttribute("aria-pressed", String(uploadRaw));
+  };
+  syncRawBtn();
+  rawBtn.onclick = () => { uploadRaw = !uploadRaw; syncRawBtn(); };
+  const probeBtn = document.createElement("button");
+  probeBtn.className = "outline";
+  probeBtn.textContent = "Probe";
+  probeBtn.onclick = async () => {
+    if (sweeping || computing) return;
+    probeBtn.disabled = true;
+    try {
+      if (!cameraLive()) await start();
+      status("probing lens settle…");
+      await settleProbe({ a: 0.12, b: 1.6, frames: 30 });
+      const tag = new Date().toISOString().replace(/[:.]/g, "-");
+      const runs = [
+        { name: "n60_down", n: 60, lo: 1.6, hi: 0.12 },
+        { name: "n60_up", n: 60, lo: 0.12, hi: 1.6 },
+        { name: "n40_down", n: 40, lo: 1.6, hi: 0.12 },
+      ];
+      for (const cfg of runs) {
+        status(`probe ${cfg.name}…`);
+        let doneRes, doneRej;
+        const waitRes = new Promise((res, rej) => { doneRes = res; doneRej = rej; });
+        await sweep({
+          n: cfg.n, lo: cfg.lo, hi: cfg.hi, settle: 0, skip: 0, raw: false,
+          id: `probe_${tag}_${cfg.name}`,
+          onResult: async (r, m) => {
+            try { await uploadFastResult(r, m); doneRes(); } catch (e) { doneRej(e); }
+          },
+        });
+        await waitRes;
+        while (computing || sweeping) await sleep(20);
+      }
+      status("probe complete & uploaded!");
+    } catch (e) {
+      log("probe err:", String(e));
+      status(`probe failed: ${e.message}`);
+    } finally {
+      probeBtn.disabled = false;
+      syncSweepBtn();
+    }
+  };
+  bar.append(rawBtn, probeBtn);
+}
+
 // The same fast continuous sweep the viewer asks for (lens lag is corrected afterwards).
 // When paired over WebRTC, tapping Sweep on the phone also streams live points + result to desktop.
 sweepBtn.onclick = () => {
   if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
-  // Far-to-near (1.6 -> 0.12 m, n=40 -> 0.20 D/step vs ~0.30 D/px Pixel 9 optical CoC):
-  // parks at far in ~250 ms (vs ~460 ms at macro), cuts capture from ~2.8 s to ~1.8 s (-36%),
-  // and matches/improves macro oracle & plane accuracy (lag_down vs lag_up).
-  const params = { n: 40, lo: 1.6, hi: 0.12, settle: 0, skip: 0, raw: false };
+  // Far-to-near (1.6 -> 0.12 m, n=60 -> 0.13 D/step): live ChArUco & RealSense probes verified
+  // n=60 preserves ~1 m target flatness/dihedral geometry while Mali-G715 finishes in ~145 ms
+  // (~2.6 s total tap-to-3D with the 280 ms park).
+  const params = { n: 60, lo: 1.6, hi: 0.12, settle: 0, skip: 0, raw: false };
   if (pairedWire?.open) {
     const wire = pairedWire;
     const raw = pairedWantRaw;
@@ -818,6 +899,14 @@ sweepBtn.onclick = () => {
       ...(raw ? { sink: pairedSink(wire) } : pairedFastHooks(wire)),
       onProgress: (k, n) => wire.send({ type: "progress", k, n }),
     }).catch((err) => { wire.send({ type: "error", message: String(err) }); log("ERR", String(err)); });
+  }
+  if (remoteUpload) {
+    const id = new Date().toISOString().replace(/[:.]/g, "-");
+    return sweep({
+      ...params, id, raw: uploadRaw,
+      ...(uploadRaw ? { sink: serverSink(id) } : {}),
+      onResult: (r, m) => { uploadDoneP = uploadFastResult(r, m).catch((e) => { log("upload err:", String(e)); status(`upload err: ${e.message}`); }); return uploadDoneP; },
+    }).catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
   }
   return sweep(params).catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
 };

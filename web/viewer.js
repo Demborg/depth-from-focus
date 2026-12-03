@@ -495,8 +495,8 @@ link.addEventListener("wire", (e) => {
 $("b-sweep").addEventListener("click", () => {
   if (!link.wire) return;
   const near = +$("r-near").value / 100, far = +$("r-far").value / 100;
-  // Sweep far -> near (lo > hi): 2x faster lens park and cleaner plane accuracy, n=40 frames.
-  const lo = Math.max(near, far), hi = Math.min(near, far), n = 40;
+  // Sweep far -> near (lo > hi) at n=60 (0.13 D/step) to preserve ~1 m target resolution.
+  const lo = Math.max(near, far), hi = Math.min(near, far), n = 60;
   const raw = wantRaw || !phoneFastDepth;
   const id = new Date().toISOString().replace(/[:.]/g, "-");
   incomingAif = null;
