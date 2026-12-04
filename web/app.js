@@ -54,7 +54,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function fitStage() {
   const s = state.track?.getSettings();
   if (!s?.width) return;
-  const hl = document.getElementById("hl"), long = 240, short = 135;
+  const hl = document.getElementById("hl"), long = 240;
+  const short = Math.max(1, Math.round(long * Math.min(s.width, s.height) / Math.max(s.width, s.height)));
   [hl.width, hl.height] = s.width > s.height ? [long, short] : [short, long];
 }
 screen.orientation?.addEventListener("change", () => setTimeout(fitStage, 300));
@@ -97,12 +98,19 @@ function sampleVideoLuma() {
 }
 
 let starting = null;
-async function start({ width = 1920, height = 1080, fps } = {}) {
+async function start({ width, height, fps } = {}) {
   if (starting) return starting;
   starting = (async () => {
     if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
+    const wantW = width ?? (urlParams.has("w") ? +urlParams.get("w") : 1920);
+    const wantH = height ?? (urlParams.has("h") ? +urlParams.get("h") : 1440);
     const wantFps = fps ?? (urlParams.has("fps") ? +urlParams.get("fps") : 60);
-    const baseVideo = { facingMode: { exact: "environment" }, width: { ideal: width }, height: { ideal: height } };
+    const baseVideo = {
+      facingMode: { exact: "environment" },
+      width: { ideal: wantW },
+      height: { ideal: wantH },
+      aspectRatio: { ideal: wantW / wantH },
+    };
     // Requesting min: 55 makes Android Camera2 pick the fixed [60, 60] AE FPS range instead of
     // variable [15, 60], holding 60 fps indoors by bumping ISO rather than extending shutter.
     const attempts = wantFps >= 55
