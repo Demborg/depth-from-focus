@@ -144,7 +144,8 @@ out float vRadius;
 ${OCT_DECODE}
 
 void main() {
-  vec4 np = texelFetch(uNormTex, ivec2(aPx), 0);
+  ivec2 px = ivec2(aPx);
+  vec4 np = texelFetch(uNormTex, px, 0);
   float cosCap = np.w;
   if (cosCap < uMinCos) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -159,6 +160,32 @@ void main() {
     gl_PointSize = 0.0;
     return;
   }
+  vec4 clip = projectionMatrix * pe;
+  if (abs(clip.x) > clip.w * 1.15 || abs(clip.y) > clip.w * 1.15) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+  // Screen-space grid LOD: when capture pixels project well below 1 px on screen (zoomed out /
+  // top-down), decimate 4x or 16x deterministically on the capture grid and widen surviving surfels.
+  float zCap = max(0.01, dot(worldPos, uCapFwd));
+  float rMinRaw = (zCap / uCapFocal) * uScale;
+  float rMinPx = (uFocalY / d) * rMinRaw;
+  if (rMinPx < 0.26) {
+    if (((px.x | px.y) & 3) != 0) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    rMinRaw *= 3.6;
+  } else if (rMinPx < 0.52) {
+    if (((px.x | px.y) & 1) != 0) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    rMinRaw *= 1.85;
+  }
   vec3 wn = octDecode(np.xy);
   vec3 ne = normalize(mat3(modelViewMatrix) * wn);
   vec3 viewDir = normalize(-pe.xyz);
@@ -171,8 +198,7 @@ void main() {
   // Exact anisotropic EWA surfel footprint: minor axis = capture pixel width (z / f),
   // major axis stretched by 1 / cos(theta_cap) along capture foreshortening (capped at 3.5x,
   // tapering back toward isotropic only at extreme grazing angles below cosCap = 0.20).
-  float zCap = max(0.01, dot(worldPos, uCapFwd));
-  float rMin = max((zCap / uCapFocal) * uScale, (0.75 * d) / uFocalY);
+  float rMin = max(rMinRaw, (0.70 * d) / uFocalY);
   float stretch = min(1.0 / max(cosCap, 0.285), 3.5);
   stretch = mix(1.0, stretch, smoothstep(0.12, 0.20, cosCap));
   float cosEff = 1.0 / stretch;
@@ -192,14 +218,17 @@ void main() {
     rMin *= 64.0 / rPx;
     rPx = 64.0;
   }
-  rPx = max(rPx, 0.75);
-  vRadius = rMin;
-  vMaj = pLen > 1e-4 ? tPar * sqrt(max(0.0, 1.0 - cosEff * cosEff)) : vec3(0.0);
+  rPx = max(rPx, 0.70);
+  // Negative vRadius signals the fast gl_PointCoord disk path for tiny screen-space splats (<=1.75 px),
+  // skipping per-fragment 3D ray-plane intersection where ellipse foreshortening is sub-pixel.
+  bool smallSplat = rPx <= 1.75;
+  vRadius = smallSplat ? -rMin : rMin;
+  vMaj = (!smallSplat && pLen > 1e-4) ? tPar * sqrt(max(0.0, 1.0 - cosEff * cosEff)) : vec3(0.0);
   vCenter = pe.xyz;
   vNormal = ne;
   vColor = color;
-  gl_Position = projectionMatrix * pe;
-  gl_PointSize = 2.0 * rPx + 1.5;
+  gl_Position = clip;
+  gl_PointSize = 2.0 * rPx + 0.75;
 }`;
 
 const SPLAT_FRAG_HEAD = /* glsl */ `
@@ -219,25 +248,40 @@ const SPLAT_INTERSECT = /* glsl */ `
   vec3 ray = vec3(ndc.x / uProjXY.x, ndc.y / uProjXY.y, -1.0);
   float denom = dot(ray, vNormal);
   if (denom >= -1e-4) discard;
-  float t = dot(vCenter, vNormal) / denom;
+  t = dot(vCenter, vNormal) / denom;
   if (t <= 0.004) discard;
   vec3 diff = t * ray - vCenter;
   float m = dot(diff, vMaj);
-  float r2 = (dot(diff, diff) - m * m) / (vRadius * vRadius);
+  r2 = (dot(diff, diff) - m * m) / (vRadius * vRadius);
   if (r2 > 1.0) discard;`;
 
 const DEPTH_FRAG = `${SPLAT_FRAG_HEAD}
 void main() {
+  float t, r2, rad = abs(vRadius);
+  if (vRadius < 0.0) {
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    if (dot(p, p) > 1.0) discard;
+    t = -vCenter.z;
+  } else {
 ${SPLAT_INTERSECT}
-  float tOff = t + max(1.4 * vRadius, 0.002 * t);
+  }
+  float tOff = t + max(1.4 * rad, 0.002 * t);
   gl_FragDepth = clamp(0.5 * ((uProjZ.x * (-tOff) + uProjZ.y) / tOff) + 0.5, 0.0, 1.0);
   fragColor = vec4(0.0);
 }`;
 
 const ACCUM_FRAG = `${SPLAT_FRAG_HEAD}
 void main() {
+  float t, r2;
+  if (vRadius < 0.0) {
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    r2 = dot(p, p);
+    if (r2 > 1.0) discard;
+    gl_FragDepth = gl_FragCoord.z;
+  } else {
 ${SPLAT_INTERSECT}
-  gl_FragDepth = clamp(0.5 * ((uProjZ.x * (-t) + uProjZ.y) / t) + 0.5, 0.0, 1.0);
+    gl_FragDepth = clamp(0.5 * ((uProjZ.x * (-t) + uProjZ.y) / t) + 0.5, 0.0, 1.0);
+  }
   // Crisp truncated Gaussian (1.0 at centre, exact 0.0 at r2 = 1.0): keeps texture sharp while
   // smoothly interpolating across inter-pixel gaps.
   float w = (exp(-3.5 * r2) - 0.030197) * 1.031138;

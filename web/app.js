@@ -3,7 +3,7 @@
 import { CameraLink } from "./net/link.js";
 import { pairFromUrl } from "./net/signal.js";
 import { packPoints, packResult, packAifJpeg } from "./net/pack.js";
-import { laggedDiopters, PIXEL9_GRAB_LAG_MS, PIXEL9_GRAB_LAG_60_MS } from "./lag.js";
+import { laggedDiopters, autoGrabLagMs, PIXEL9_GRAB_LAG_MS, PIXEL9_GRAB_LAG_60_MS } from "./lag.js";
 import { urlOpts, captureOrientation } from "./cloud.js";
 import { createPhone3D } from "./phone3d.js";
 
@@ -355,6 +355,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     if (fast && (lock === "auto" || lock === false)) {
       const preWait = 200 - (performance.now() - tPark0);
       if (preWait > 0) await sleep(preWait);
+      await nextFrame(); // flush any focusMode:manual Camera2 stall before measuring live FPS
       lockedFps = await measureFps(4);
       if (lock === false || lockedFps.fps >= 45) {
         const sNow = state.track.getSettings();
@@ -375,7 +376,11 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     const parkWallMs = Math.round(performance.now() - tPark0);
     const useDecoupled = fast && (lockedFps?.fps ?? 0) >= 45;
     const frameMs = useDecoupled ? Math.min(22, Math.max(15, lockedFps.med || 16.67)) : 33.3;
-    const grabLagMs = lagMs ?? (urlParams.has("lag") ? +urlParams.get("lag") : (useDecoupled ? PIXEL9_GRAB_LAG_60_MS : PIXEL9_GRAB_LAG_MS));
+    const explicitLagMs = lagMs ?? (urlParams.has("lag") ? +urlParams.get("lag") : null);
+    // Conservative lead/tail bounds during capture; exact lag is resolved from recorded media_time
+    // cadence after the sweep so mid-sweep 60/50/30 fps AE shifts never mis-label or clip the tail.
+    const leadLagMs = explicitLagMs ?? (useDecoupled ? PIXEL9_GRAB_LAG_60_MS : PIXEL9_GRAB_LAG_MS);
+    const tailLagMs = explicitLagMs ?? PIXEL9_GRAB_LAG_MS;
     const reqAt = (idx) => focusAt(lo, hi, Math.min(idx, n - 1) / Math.max(1, n - 1), spacing);
     const lumaBefore = sampleVideoLuma();
     const tSweep0 = performance.now();
@@ -416,13 +421,13 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       })();
 
       const leadLeadWindow = 2.5 * frameMs;
-      const maxIter = maxAlloc + Math.ceil((grabLagMs + 120) / frameMs);
+      const maxIter = maxAlloc + Math.ceil((tailLagMs + 120) / frameMs);
       for (let it = 0; it < maxIter; it++) {
         const meta = await nextFrame();
         const now = performance.now();
         const tGrab = now - t0;
         const isTail = focusDone;
-        if (skipLead && !isTail && tGrab - grabLagMs < tRamp0 - leadLeadWindow) {
+        if (skipLead && !isTail && tGrab - leadLagMs < tRamp0 - leadLeadWindow) {
           skippedLead++;
           const prog = Math.min(n, Math.round(((now - tSweep0) / sweepTargetMs) * n));
           onProgress?.(prog, n);
@@ -454,7 +459,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         const prog = isTail ? n : Math.min(n, Math.round(((now - tSweep0) / sweepTargetMs) * n));
         onProgress?.(prog, n);
         status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round((prog / n) * 100))}%`);
-        if (isTail && tGrab - (tLastReq - t0) >= grabLagMs + 25) break;
+        if (isTail && tGrab - (tLastReq - t0) >= tailLagMs + 25) break;
       }
       aborted = true;
       await driverP;
@@ -477,7 +482,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       for (let step = 0; step < totalSteps; step++) {
         const cmdIdx = firstCmd + step;
         const isTail = cmdIdx >= n;
-        if (isTail && tLastReq > 0 && frames.length > 0 && performance.now() - tLastReq >= grabLagMs + 20) break;
+        if (isTail && tLastReq > 0 && frames.length > 0 && performance.now() - tLastReq >= tailLagMs + 20) break;
         // In fast continuous mode, arm requestVideoFrameCallback BEFORE awaiting pendingFocus.p so
         // an occasional >33 ms applyConstraints spike never misses the next 30 fps frame boundary.
         const fastFrameP = fast ? nextFrame().then((meta) => ({ meta, tGrab: performance.now() - t0 })) : null;
@@ -505,7 +510,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         // Skip duplicate frames arriving while the lens is still parked at lo (inside the
         // Camera2+VCM lag window), keeping two clean anchor frames right before the ramp moves
         // so far (~1 m) targets never clip against frame 0.
-        if (skipLead && !isTail && tGrab - grabLagMs < tRamp0 - 100) {
+        if (skipLead && !isTail && tGrab - leadLagMs < tRamp0 - 100) {
           skippedLead++;
           onProgress?.(Math.min(cmdIdx + 1, n), n);
           status(`sweeping ${Math.min(100, Math.round(((cmdIdx + 1) / n) * 100))}%`);
@@ -547,7 +552,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
         onProgress?.(Math.min(cmdIdx + 1, n), n);
         status(isTail ? "finishing…" : `sweeping ${Math.min(100, Math.round(((cmdIdx + 1) / n) * 100))}%`);
         if (!fast) log(`frame ${fi + 1}/${n}${isTail ? " (tail)" : ""} req=${req.toFixed(3)} rep=${st.focusDistance}`);
-        if (isTail && tLastReq > 0 && tGrab - (tLastReq - t0) >= grabLagMs + 20) break;
+        if (isTail && tLastReq > 0 && tGrab - (tLastReq - t0) >= tailLagMs + 20) break;
       }
     }
     const sweepWallMs = performance.now() - tSweep0;
@@ -570,11 +575,12 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
     const evs = frames.map((f) => (f.exp_ms && f.iso ? f.exp_ms * f.iso : 0)).filter((v) => v > 0);
     const expDriftPct = evs.length >= 2 ? +(((Math.max(...evs) - Math.min(...evs)) / evs[0]) * 100).toFixed(1) : 0;
     const lumaDriftPct = lumaBefore && lumaAfter ? +(((lumaAfter - lumaBefore) / lumaBefore) * 100).toFixed(1) : 0;
+    const finalLagMs = explicitLagMs ?? autoGrabLagMs(frames);
     const perf = {
       fpsConstraint: state.fpsConstraint,
       startFps: state.startFps?.fps ?? 0,
       lockedFps: lockedFps?.fps ?? 0,
-      expMode, spacing, lagMs: grabLagMs,
+      expMode, spacing, lagMs: finalLagMs,
       sweepFps: dm.med > 0 ? +(1000 / dm.med).toFixed(1) : 0,
       dtMedia: dm, dtGrab: dg, drops, dropThreshMs,
       frames: frames.length, cmds: focusCmds ? focusCmds.length : frames.length,
@@ -586,7 +592,7 @@ async function sweep({ n = 30, settle = 150, skip = 2, quality = 0.95, lo, hi, i
       expDriftPct, lumaBefore, lumaAfter, lumaDriftPct,
     };
     metaObj = {
-      id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, lock, lagMs: grabLagMs, raw, fast },
+      id, width: vW, height: vH, params: { n, settle, skip, quality, lo, hi, spacing, lock, lagMs: finalLagMs, raw, fast },
       t0_ms: t0, total_ms: performance.now() - t0, locked, caps: caps(), frames,
       ...(focusCmds ? { focus_cmds: focusCmds } : {}),
       perf,
@@ -1002,18 +1008,29 @@ let uploadDoneP = Promise.resolve();
 async function uploadFastResult({ result, colours }, metaObj) {
   status("uploading result…");
   const id = metaObj.id;
-  const [aifBlob, packed] = await Promise.all([
+  const hasL2 = !!(result.diopter2 && result.conf2 && result.bgColours);
+  const [aifBlob, packed, bgBlob, packed2] = await Promise.all([
     packAifJpeg(colours, result.w, result.h),
     packResult(result),
+    hasL2 ? packAifJpeg(result.bgColours, result.w, result.h) : null,
+    hasL2 ? packResult({ w: result.w, h: result.h, diopter: result.diopter2, diopterSmooth: result.diopter2, conf: result.conf2 }) : null,
   ]);
-  const metaOut = { ...metaObj, depth_compressed: packed.compressed };
-  await Promise.all([
+  const metaOut = { ...metaObj, depth_compressed: packed.compressed, ...(hasL2 ? { has_layer2: true } : {}) };
+  const posts = [
     post(`/api/blob?stack=${id}&name=aif.jpg`, aifBlob, "image/jpeg"),
     post(`/api/blob?stack=${id}&name=depth.bin`, packed.blob, "application/octet-stream"),
     post(`/api/meta?stack=${id}`, JSON.stringify(metaOut)),
-  ]);
+  ];
+  if (bgBlob && packed2) {
+    posts.push(
+      post(`/api/blob?stack=${id}&name=bg.jpg`, bgBlob, "image/jpeg"),
+      post(`/api/blob?stack=${id}&name=depth2.bin`, packed2.blob, "application/octet-stream"),
+    );
+  }
+  await Promise.all(posts);
   remoteLog({ kind: "sweep", id, params: metaObj.params, perf: metaObj.perf });
-  status(`uploaded ${id.slice(11, 19)} (${Math.round((aifBlob.size + packed.blob.size) / 1024)} KB)`);
+  const kb = Math.round((aifBlob.size + packed.blob.size + (bgBlob?.size ?? 0) + (packed2?.blob.size ?? 0)) / 1024);
+  status(`uploaded ${id.slice(11, 19)} (${kb} KB)`);
 }
 if (remoteUpload && !pairing) {
   const bar = document.getElementById("bar");
@@ -1075,11 +1092,11 @@ sweepBtn.onclick = () => {
   if (sweeping || computing) return;
   if (!cameraLive()) return start().catch((e) => { syncSweepBtn(); log("ERR", String(e)); });
   const spacing = urlParams.get("spacing") || "sqrt";
-  const nSweep = urlParams.has("n") ? Math.max(8, Math.min(120, +urlParams.get("n") || 40)) : 40;
+  const nSweep = urlParams.has("n") ? Math.max(8, Math.min(120, +urlParams.get("n") || 60)) : 60;
   const lockMode = urlParams.get("fps") === "30" ? true : (urlParams.get("fps") === "60" ? false : "auto");
-  // Far-to-near (1.6 -> 0.12 m, sqrt-diopter spacing, n=40): denser in 0.6-2 D (~0.09-0.14 D/step,
-  // matching uniform n=60 at ~1 m with zero Z-bias) and coarser in 4-8 D (~0.21-0.30 D/step).
-  // Runs unlocked at 60 fps (~0.67 s sweep) when Camera2 holds >=45 fps, else locked 30 fps (~1.3 s).
+  // Far-to-near (1.6 -> 0.12 m, sqrt-diopter spacing, n=60): extra-dense in 0.6-2 D (~0.06-0.09
+  // D/step) and crisp in 4-8 D (~0.16-0.21 D/step). Runs unlocked at 60 fps (~1.0 s sweep) when
+  // Camera2 holds >=45 fps, else locked 30 fps (~2.0 s).
   const params = { n: nSweep, lo: 1.6, hi: 0.12, settle: 0, skip: 0, spacing, lock: lockMode, raw: false };
   if (pairedWire?.open) {
     const wire = pairedWire;

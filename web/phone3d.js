@@ -22,7 +22,8 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
   stage.append(canvas);
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
   renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
-  renderer.setPixelRatio(devicePixelRatio);
+  // Cap DPR at 1.75 on high-DPI phones (~2.25x less RGBA16F splat fill-rate on 2.6-3x displays).
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x000000);
   const camera = new THREE.PerspectiveCamera(50, 9 / 16, 0.005, 50);
@@ -39,6 +40,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
   let cloud = null, grid = null, gizmo = null, levelled = false;
   const splatRenderer = createSplatRenderer(renderer);
   let useSplats = !!splatRenderer;
+  let dirty = true, lastRenderKey = "";
   let tilt = false, topView = false, measuring = false, atHome = true, q0 = null;
   let onTilt = () => {}, onTop = () => {}, onMeasure = () => {}, onSplats = () => {};
   let fly = null; // { t0, p0, p1, c0, c1, q0, q1 }
@@ -68,6 +70,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     }
     camera.updateProjectionMatrix();
     material.size = splatSize();
+    dirty = true;
   }
   addEventListener("resize", () => { if (!canvas.hidden) resize(); });
 
@@ -76,6 +79,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     camera.zoom = z;
     camera.updateProjectionMatrix();
     material.size = splatSize();
+    dirty = true;
   }
 
   // Apply locked top-down camera pose immediately (1:1, zero damping lag).
@@ -206,6 +210,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
       };
     }
     onMeasure({ on: measuring, count: segs.length, pending: !!first, summary });
+    dirty = true;
   }
 
   function syncSegVisual(s) {
@@ -503,7 +508,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
       const nPts = cloud?.geometry?.getAttribute("position")?.count ?? 0;
       const stride = Math.max(1, Math.floor(nPts / 180000));
       const p = pick(cx, cy, dragHandle.isTouch, stride);
-      if (p) { dragHandle.setPt(p); emitMeasure(); }
+      if (p) { dragHandle.setPt(p); emitMeasure(); dirty = true; }
     }
     if (tilt) {
       const R = tiltWorldRotation();
@@ -532,12 +537,19 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
           if (doneQ && !measuring && orientation.q) setTilt(true);
         }
       }
+      dirty = true;
     } else if (!atHome && !topView) {
       controls.update();
     }
     const moved = !tilt && !atHome && (topView || camera.position.lengthSq() > 0.0025);
     if (gizmo) gizmo.visible = moved;
     if (grid) grid.visible = moved && levelled;
+    const key = `${camera.position.x.toFixed(5)},${camera.position.y.toFixed(5)},${camera.position.z.toFixed(5)}|` +
+      `${camera.quaternion.x.toFixed(5)},${camera.quaternion.y.toFixed(5)},${camera.quaternion.z.toFixed(5)},${camera.quaternion.w.toFixed(5)}|` +
+      `${camera.zoom.toFixed(4)}|${useSplats ? 1 : 0}|${moved ? 1 : 0}|${segs.length}`;
+    if (!dirty && key === lastRenderKey) return;
+    dirty = false;
+    lastRenderKey = key;
     updateOverlays();
     if (useSplats && splatRenderer && cloud?.visible) {
       splatRenderer.render(scene, camera, cloud);
@@ -639,6 +651,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     setMeasure,
     setSplats(on) {
       useSplats = !!on && !!splatRenderer;
+      dirty = true;
       onSplats(useSplats);
     },
     clearMeasure,
@@ -646,6 +659,7 @@ export function createPhone3D(stage, orientation, { labelsEl = null } = {}) {
     /** result/colours from dff-worker.js: builds the gravity-levelled cloud and starts at the exact
      *  capture pose. */
     show(r, colours, { depth = "smooth", screenAngle = 0, orientation: capOri = null } = {}) {
+      dirty = true;
       clearMeasure();
       topView = false;
       measuring = false;

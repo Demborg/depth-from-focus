@@ -537,8 +537,8 @@ link.addEventListener("wire", (e) => {
 $("b-sweep").addEventListener("click", () => {
   if (!link.wire) return;
   const near = +$("r-near").value / 100, far = +$("r-far").value / 100;
-  // Sweep far -> near (lo > hi) at n=60 (0.13 D/step) to preserve ~1 m target resolution.
-  const lo = Math.max(near, far), hi = Math.min(near, far), n = 60;
+  // Sweep far -> near (lo > hi) at n=60 with sqrt-diopter spacing (denser in 0.6-2 D, crisp in 4-8 D).
+  const lo = Math.max(near, far), hi = Math.min(near, far), n = 60, spacing = "sqrt";
   const raw = wantRaw || !phoneFastDepth;
   const id = new Date().toISOString().replace(/[:.]/g, "-");
   incomingAif = null;
@@ -553,7 +553,7 @@ $("b-sweep").addEventListener("click", () => {
   $("b-sweep").disabled = true;
   $("prog").value = 0;
   ui.status("Sweeping…", "linked");
-  link.wire.send({ type: "sweep", params: { n, lo, hi, settle: 0, skip: 0, id, raw } });
+  link.wire.send({ type: "sweep", params: { n, lo, hi, spacing, settle: 0, skip: 0, id, raw } });
 });
 // ---------------------------------------------------------------- measuring
 // Click two points on the cloud to measure the straight-line distance between them (metres, in
