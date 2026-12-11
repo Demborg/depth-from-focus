@@ -1,4 +1,4 @@
-// Desktop viewer: pairs with the phone (QR + encrypted MQTT handshake + LAN WebRTC, from stopmotion),
+// Desktop viewer: pairs with the phone (QR + encrypted MQTT handshake + WebRTC, from stopmotion),
 // triggers a fast focus sweep, runs depth-from-focus on the GPU (WebGPU), and renders a point cloud levelled
 // with the phone's orientation sensor.
 import * as THREE from "three";
@@ -420,7 +420,7 @@ const LINK_TEXT = { starting: "Starting…", waiting: "Waiting for phone", conne
 function phoneUrl(pairing) {
   // When running the local dev server on localhost, point the QR code at the HTTPS Pages capture
   // page so the phone can scan wirelessly (and gets a secure context for camera + IMU sensors),
-  // while WebRTC streams back directly over LAN.
+  // while WebRTC streams back directly peer-to-peer.
   const u = new URL("capture.html", SAVE ? "https://demborg.se/depth-from-focus/" : location.href);
   u.hash = "pair=" + pairString(pairing);
   return u.href;

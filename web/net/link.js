@@ -2,7 +2,11 @@
 import { openEncryptedSignal, pairingsForEveryBroker, randomId } from './signal.js';
 import { Wire } from './wire.js';
 
-const LAN_ONLY_RTC_CONFIG = { iceServers: [] };
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
+  ],
+};
 const CAMERA_INBOX = 'cam';
 const REMOTE_INBOX = 'rem';
 const ICE_GATHERING_TIMEOUT_MS = 4000;
@@ -69,7 +73,7 @@ export class CameraLink extends Link {
     this.wire = null;
     this.#offerId = randomId(6);
     this.#answered = false;
-    const peer = (this.#peer = new RTCPeerConnection(LAN_ONLY_RTC_CONFIG));
+    const peer = (this.#peer = new RTCPeerConnection(RTC_CONFIG));
     this.#sender = peer.addTrack(this.#stream.getVideoTracks()[0], this.#stream);
     const wire = new Wire(peer.createDataChannel('control', { ordered: true }));
     wire.addEventListener('open', () => { if (this.#peer === peer) this.announceWire(wire); });
@@ -192,7 +196,7 @@ export class RemoteLink extends Link {
     this.#answer = null;
     this.#peer?.close();
     this.wire = null;
-    const peer = (this.#peer = new RTCPeerConnection(LAN_ONLY_RTC_CONFIG));
+    const peer = (this.#peer = new RTCPeerConnection(RTC_CONFIG));
     peer.addEventListener('track', (e) => {
       if (this.#peer === peer) this.dispatchEvent(new CustomEvent('track', { detail: e.streams[0] }));
     });
